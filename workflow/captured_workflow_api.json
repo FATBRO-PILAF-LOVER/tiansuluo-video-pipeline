@@ -1,0 +1,390 @@
+{
+  "121": {
+    "inputs": {
+      "samples": [
+        "730",
+        0
+      ],
+      "vae": [
+        "1313",
+        3
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAE解码（音频）"
+    }
+  },
+  "136": {
+    "inputs": {
+      "prompt": [
+        "1312",
+        18
+      ],
+      "width": [
+        "1312",
+        19
+      ],
+      "height": [
+        "1312",
+        20
+      ],
+      "length": [
+        "1312",
+        21
+      ],
+      "ref_image_size": "match",
+      "clip": [
+        "1313",
+        1
+      ],
+      "vae": [
+        "1313",
+        2
+      ],
+      "audio_vae": [
+        "1313",
+        3
+      ],
+      "ref_images.ref_image_0": [
+        "1312",
+        0
+      ],
+      "ref_images.ref_image_1": [
+        "1312",
+        1
+      ],
+      "ref_images.ref_image_2": [
+        "1312",
+        2
+      ],
+      "ref_images.ref_image_3": [
+        "1312",
+        3
+      ],
+      "ref_images.ref_image_4": [
+        "1312",
+        4
+      ]
+    },
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": {
+      "title": "MiniMax H3 Reference to Video"
+    }
+  },
+  "142": {
+    "inputs": {
+      "seed": 738058121390499
+    },
+    "class_type": "easy seed",
+    "_meta": {
+      "title": "Click \"Manual Random Seed\" to start Gens!"
+    }
+  },
+  "668": {
+    "inputs": {
+      "resize_type": "scale by multiplier",
+      "resize_type.scale": 2.0,
+      "quality": "ULTRA",
+      "images": [
+        "1307",
+        0
+      ],
+      "strength": 1,
+      "image_encoding": "8-bit RGB"
+    },
+    "class_type": "RTXVideoSuperResolution",
+    "_meta": {
+      "title": "RTX Video Super Resolution"
+    }
+  },
+  "677": {
+    "inputs": {
+      "max_resolution": 1024,
+      "jpeg_quality": 80,
+      "suppress_default_preview": true,
+      "preview_frames": [
+        "1312",
+        21
+      ],
+      "preview_fps": 12,
+      "tiny_vae": "taeh3.safetensors",
+      "model": [
+        "1309",
+        0
+      ]
+    },
+    "class_type": "ModelPreviewOverrideKJ",
+    "_meta": {
+      "title": "Model Preview Override"
+    }
+  },
+  "710": {
+    "inputs": {
+      "lora_name": "minimax/minimax_h3_turbo_v4_step600_ema_pruned_comfyui.safetensors",
+      "strength_model": 0.75,
+      "model": [
+        "748",
+        0
+      ]
+    },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": {
+      "title": "LoRA加载器（仅模型）"
+    }
+  },
+  "718": {
+    "inputs": {
+      "select": 2,
+      "model_1": [
+        "748",
+        0
+      ],
+      "model_2": [
+        "710",
+        0
+      ]
+    },
+    "class_type": "Model Switch (JPS)",
+    "_meta": {
+      "title": "Model Switch (JPS)"
+    }
+  },
+  "725": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "K采样器选择"
+    }
+  },
+  "727": {
+    "inputs": {
+      "noise_seed": [
+        "142",
+        0
+      ]
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "随机噪波"
+    }
+  },
+  "728": {
+    "inputs": {
+      "scheduler": "beta",
+      "steps": 8,
+      "denoise": 1.0,
+      "model": [
+        "677",
+        0
+      ]
+    },
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "基本调度器"
+    }
+  },
+  "729": {
+    "inputs": {
+      "model": [
+        "677",
+        0
+      ],
+      "conditioning": [
+        "136",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "基本引导器"
+    }
+  },
+  "730": {
+    "inputs": {
+      "noise": [
+        "727",
+        0
+      ],
+      "guider": [
+        "729",
+        0
+      ],
+      "sampler": [
+        "725",
+        0
+      ],
+      "sigmas": [
+        "1311",
+        0
+      ],
+      "latent_image": [
+        "136",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "自定义采样器（高级）"
+    }
+  },
+  "732": {
+    "inputs": {
+      "images": [
+        "1310",
+        0
+      ],
+      "frame_rate": 24.0,
+      "filename_prefix": "comfyui",
+      "save_output": true,
+      "audio": [
+        "121",
+        0
+      ]
+    },
+    "class_type": "ZealmanVideoOutput",
+    "_meta": {
+      "title": "Zealman 视频输出"
+    }
+  },
+  "748": {
+    "inputs": {
+      "attention": "comfy kitchen attention",
+      "model": [
+        "1313",
+        0
+      ]
+    },
+    "class_type": "ModelAttentionBackend",
+    "_meta": {
+      "title": "ModelAttentionBackend"
+    }
+  },
+  "1307": {
+    "inputs": {
+      "samples": [
+        "730",
+        0
+      ],
+      "vae": [
+        "1313",
+        2
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE解码"
+    }
+  },
+  "1308": {
+    "inputs": {
+      "model": [
+        "718",
+        0
+      ],
+      "head_chunks": 4
+    },
+    "class_type": "MiniMaxLowVRAMAttention",
+    "_meta": {
+      "title": "MiniMax H3 Low VRAM Attention"
+    }
+  },
+  "1309": {
+    "inputs": {
+      "model": [
+        "1308",
+        0
+      ],
+      "chunks": 2,
+      "seq_threshold": 4096
+    },
+    "class_type": "MiniMaxChunkFeedForward",
+    "_meta": {
+      "title": "MiniMax H3 Chunk FeedForward"
+    }
+  },
+  "1310": {
+    "inputs": {
+      "clean_file_cache": true,
+      "clean_processes": true,
+      "clean_dlls": true,
+      "retry_times": 3,
+      "anything": [
+        "668",
+        0
+      ]
+    },
+    "class_type": "RAMCleanup",
+    "_meta": {
+      "title": "🎈RAM-Cleanup"
+    }
+  },
+  "1311": {
+    "inputs": {
+      "sigmas": [
+        "728",
+        0
+      ],
+      "extra_steps": 2,
+      "start_at_sigma": 0.65,
+      "end_at_sigma": 0.0,
+      "spacing": "cosine"
+    },
+    "class_type": "H3SigmaRefiner",
+    "_meta": {
+      "title": "H3 Sigma Refiner"
+    }
+  },
+  "1312": {
+    "inputs": {
+      "fps": 24.0,
+      "video_trim_seconds": "auto",
+      "audio_trim_seconds": "auto",
+      "image_max_side": "auto",
+      "video_max_side": "512",
+      "prompt": "subject_definitions:\n<Subject 1> is the 蓝衣女孩 in <Picture 1>, with a fair complexion, refined features, long black hair arranged in an elaborate updo, blue floral hair ornaments with dangling beads, red lipstick, dangling earrings, layered necklaces, and an ornate blue-and-gold sleeveless historical dress with sheer flowing sleeves.\n<Subject 2> is the 黑衣男子 in <Picture 2>, with a pale complexion, sharp features, long black hair tied into a high ponytail, a silver hair ornament, dark eyebrows, a black layered historical robe, wide flowing sleeves, subtle gray embroidered trim, and a decorative belt.\n<Subject 3> is the 红衣女子 in <Picture 3>, with a fair complexion, gentle facial features, long black hair styled half-up with red hair ornaments, dangling earrings, natural makeup, a deep-red embroidered historical robe, wide sleeves, a dark waist belt, and hanging tassel accessories.\n<Subject 4> is the 郊野 in <Picture 4>, featuring a large moss-covered tree trunk, spreading branches, abundant pale-pink blossoms, a sunlit grassy meadow, distant leafy woodland, soft atmospheric haze, and drifting flower petals.\n<Subject 5> is the 庭院 in <Picture 5>, featuring weathered stone arches, carved lattice windows, ochre fabric awnings, climbing vines, lush potted tropical plants, a shallow reflecting pool with lily pads, stone steps, and warm earthy tones.\n\nsummary:\n[reference generation] Create a 10-second cinematic historical-fantasy video in which the blue-clad girl carries the injured black-clad man through a blossom-filled countryside, arrives at an ornate courtyard where the red-clad woman questions them, and the man reveals that he has been struck by an arrow, with graceful tracking cinematography, natural cloth movement, atmospheric depth, and polished high-detail visuals.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - keeps the blue-and-gold historical dress, sheer flowing sleeves, elaborate black updo, blue floral ornaments, fair complexion, and layered jewelry.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - keeps the long black ponytail, silver hair ornament, black layered robe, wide sleeves, gray embroidered trim, pale complexion, and decorative belt.\n<Subject 3> (appears in [Shot 2], [Shot 3]): fully_preserved - keeps the deep-red embroidered robe, long black half-up hairstyle, red hair ornaments, wide sleeves, dark waist belt, dangling earrings, and fair complexion.\n<Subject 4> (appears in [Shot 1]): fully_preserved - keeps the moss-covered tree, pink blossoms, sunlit meadow, distant woodland, soft haze, and drifting petals.\n<Subject 5> (appears in [Shot 2], [Shot 3]): fully_preserved - keeps the stone arches, lattice windows, ochre awnings, climbing vines, lush plants, reflecting pool, lily pads, and stone steps.\n\ndetailed_description:\nA polished cinematic historical-fantasy sequence with soft natural light, elegant period-costume detail, warm color grading, atmospheric depth, and fluid camera movement. The visual language combines a gentle tracking shot with restrained close-ups, preserving clear spatial continuity and believable fabric and body motion.\n[Shot 1] <Subject 1> carries <Subject 2> on her back along a flower-strewn path in <Subject 4>, framed in a medium-wide tracking shot beneath the flowering tree. <Subject 2>'s black robes hang heavily over her shoulders while her translucent blue sleeves and his long ponytail sway with each step; petals drift through the sunbeams. Footsteps press into the grass, fabric brushes against fabric, and after a brief breath and a determined glance toward the distant path, <Subject 1> (S1) says, <d>[Chinese] 师兄，马上就到了，坚持下</d>.\n[Shot 2] At 00:03.300, match on action from <Subject 1>'s forward step into the stone courtyard of <Subject 5>; <Subject 3> sits beside the reflecting pool in the middle ground as the pair enters behind her. The camera pans from the rippling water and falling petals to <Subject 3>'s face, allowing a brief pause as she turns and studies them. Water trickles, footsteps stop on the stone, and sleeves settle before <Subject 3> (S2) says, <d>[Chinese] 你们这是？</d>.\n[Shot 3] At 00:06.700, use an eyeline match from <Subject 3> to a three-person composition: <Subject 1> lowers <Subject 2> carefully while facing <Subject 3> across the courtyard pool. The camera pushes in slowly as <Subject 2> steadies himself, one hand tightening against his robe, with a subtle indication of an arrow injury beneath the black garments. A short breath, cloth movement, and the faint splash of disturbed water create a visual and physical buffer before <Subject 2> (S3) says, <d>[Chinese] 师姐我中箭了</d>.\n\noverall_soundscape:\nSoft countryside wind through flowering branches, drifting petals brushing leaves, measured footsteps through grass, layered robes and sheer sleeves rustling, the weight of a carried body shifting against fabric, stone footsteps in the courtyard, gentle water trickling, faint ripples in the reflecting pool, a restrained breath of pain, and subtle garment movement as the injured man steadies himself.\n\nnon_diegetic_music:\nA restrained historical-fantasy score with delicate bamboo flute, sparse guqin plucks, low sustained strings, and soft frame-drum pulses; it begins airy and pastoral, gains quiet urgency during the journey, then narrows into a suspended chord beneath the courtyard revelation.",
+      "seconds": 10,
+      "aspect_ratio": "16:9 (Widescreen)",
+      "megapixels": 0.98,
+      "multiple": 32,
+      "ref_image_0": "Untitled(3).jpg",
+      "ref_image_1": "Untitled(1).jpg",
+      "ref_image_2": "Untitled(4).jpg",
+      "ref_image_3": "ai008.png",
+      "ref_image_4": "elie-paquiet-04-beauty_2463f50c009a.jpg",
+      "ref_image_5": "",
+      "ref_image_6": "",
+      "ref_image_7": "",
+      "ref_image_8": "",
+      "ref_video_0": "",
+      "ref_video_1": "",
+      "ref_video_2": "",
+      "ref_audio_0": "",
+      "ref_audio_1": "",
+      "ref_audio_2": "",
+      "media_files": "[]"
+    },
+    "class_type": "ZealmanH3PickReferenceMedia",
+    "_meta": {
+      "title": "Zealman H3 参考素材"
+    }
+  },
+  "1313": {
+    "inputs": {
+      "unet_name": "minimax/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default",
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "clip_device": "default",
+      "video_vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+      "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+      "attention": "pytorch attention",
+      "lora_stack": "[]"
+    },
+    "class_type": "ZealmanH3ModelLoader",
+    "_meta": {
+      "title": "Zealman H3 模型加载"
+    }
+  }
+}

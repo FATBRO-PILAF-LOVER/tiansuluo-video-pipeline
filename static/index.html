@@ -1,0 +1,962 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>天素罗视频流水线</title>
+<style>
+:root {
+  --bg: #f7f7f5;
+  --card: #ffffff;
+  --border: #e4e4e0;
+  --border-strong: #cfcfc9;
+  --text: #2c2c2a;
+  --muted: #888780;
+  --hint: #b4b2a9;
+  --accent: #378add;
+  --accent-bg: #e6f1fb;
+  --success: #639922;
+  --success-bg: #eaf3de;
+  --danger: #e24b4a;
+  --danger-bg: #fcebeb;
+  --info: #185fa5;
+  --info-bg: #e6f1fb;
+  --amber: #ba7517;
+  --amber-bg: #faeeda;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.6;
+  padding: 20px;
+  max-width: 860px;
+  margin: 0 auto;
+}
+h1 { font-size: 18px; font-weight: 600; }
+h2 { font-size: 15px; font-weight: 600; }
+h3 { font-size: 13px; font-weight: 600; }
+button {
+  font-size: 13px;
+  padding: 6px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text);
+  cursor: pointer;
+  transition: all .15s;
+}
+button:hover { border-color: var(--accent); color: var(--accent); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover { background: #185fa5; color: #fff; }
+button.danger { color: var(--danger); }
+button.danger:hover { border-color: var(--danger); color: var(--danger); }
+button.small { font-size: 12px; padding: 3px 10px; }
+textarea, input[type=text] {
+  width: 100%;
+  font-size: 13px;
+  font-family: inherit;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text);
+}
+textarea:focus, input:focus { outline: none; border-color: var(--accent); }
+textarea { resize: vertical; }
+
+.header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+.header .sub { color: var(--muted); font-size: 12px; }
+.status-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--hint); }
+.dot.on { background: var(--success); }
+.dot.off { background: var(--hint); }
+
+.notice {
+  font-size: 12px; color: var(--muted);
+  background: #f0f0ed; border-radius: 6px; padding: 9px 12px; margin-bottom: 16px;
+}
+
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 14px; }
+.card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.card-num { width: 22px; height: 22px; border-radius: 6px; background: #f0f0ed; color: var(--muted); font-size: 12px; display: flex; align-items: center; justify-content: center; font-weight: 600; flex: none; }
+.card-title { font-size: 14px; font-weight: 600; }
+.card-status { font-size: 12px; color: var(--muted); margin-left: auto; }
+.card-status.running { color: var(--info); }
+.card-status.done { color: var(--success); }
+.card-status.failed { color: var(--danger); }
+
+.collapsed-hint { height: 90px; border: 1px dashed var(--border-strong); border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--hint); font-size: 12px; cursor: pointer; }
+.collapsed-hint:hover { border-color: var(--accent); color: var(--accent); }
+
+.section-label { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+.ref-count { font-weight: 400; font-size: 11px; color: var(--hint); }
+.ref-rule { font-size: 12px; color: var(--muted); }
+
+.ref-block { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+.char-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-start; }
+.char-row .ref-block { flex: 0 1 auto; min-width: 130px; margin-bottom: 8px; }
+.ref-block-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.ref-block-title { font-size: 13px; font-weight: 600; width: 56px; flex: none; }
+.ref-imgs { display: flex; gap: 8px; flex-wrap: wrap; }
+.ref-thumb { width: 56px; height: 56px; border-radius: 6px; position: relative; overflow: hidden; border: 1px solid var(--border); background: #f0f0ed; }
+.ref-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ref-thumb .del { position: absolute; top: 2px; right: 2px; width: 16px; height: 16px; background: rgba(0,0,0,.55); color: #fff; border-radius: 50%; font-size: 11px; line-height: 16px; text-align: center; cursor: pointer; }
+.ref-add { width: 56px; height: 56px; border: 1px dashed var(--border-strong); border-radius: 6px; display: flex; align-items: center; justify-content: center; color: var(--hint); font-size: 22px; cursor: pointer; flex: none; }
+.ref-add:hover { border-color: var(--accent); color: var(--accent); }
+.ref-add.disabled { opacity: .35; cursor: not-allowed; }
+.ref-block .btn-row { margin-top: 6px; display: flex; gap: 8px; align-items: center; }
+
+.audio-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.audio-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; background: var(--amber-bg); color: var(--amber); border-radius: 6px; padding: 4px 10px; }
+.audio-chip .del { cursor: pointer; font-weight: 600; }
+
+.optimize-box { border: 1px solid var(--info); background: var(--info-bg); border-radius: 8px; padding: 12px 14px; font-size: 12px; line-height: 1.7; margin: 10px 0; white-space: pre-wrap; max-height: 260px; overflow-y: auto; }
+
+.progress { height: 6px; background: #f0f0ed; border-radius: 3px; overflow: hidden; margin: 10px 0; }
+.progress > div { height: 100%; background: var(--accent); transition: width .4s; }
+
+.video-box { width: 100%; border-radius: 8px; background: #000; margin-top: 10px; }
+.video-box video { width: 100%; display: block; border-radius: 8px; }
+
+/* 弹窗 */
+.modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: none; align-items: center; justify-content: center; z-index: 100; }
+.modal-mask.show { display: flex; }
+.modal { background: #fff; border-radius: 12px; width: 680px; max-width: 92vw; max-height: 86vh; display: flex; flex-direction: column; overflow: hidden; }
+.modal-head { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
+.modal-head .close { cursor: pointer; font-size: 20px; color: var(--muted); }
+.modal-body { padding: 16px 20px; overflow-y: auto; flex: 1; }
+.char-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
+.char-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+.char-card .thumb { width: 100%; height: 90px; background: #f0f0ed; border-radius: 6px; margin-bottom: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; color: var(--hint); }
+.char-card .thumb img { width: 100%; height: 100%; object-fit: cover; }
+.char-name { font-size: 13px; font-weight: 600; }
+.char-desc { font-size: 11px; color: var(--muted); margin: 2px 0 8px; min-height: 16px; }
+.char-card .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.form-row { display: flex; gap: 8px; margin-bottom: 10px; align-items: flex-start; }
+.form-row input { flex: 1; }
+.form-row textarea { flex: 1; min-height: 60px; resize: vertical; }
+
+.hidden { display: none !important; }
+.error-text { color: var(--danger); font-size: 12px; }
+.muted { color: var(--muted); }
+.spacer { flex: 1; }
+
+/* 模式切换 */
+.mode-switch { display: inline-flex; gap: 4px; margin-left: 12px; }
+.mode-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.mode-btn.active:hover { background: #185fa5; color: #fff; }
+
+/* 故事拆段审阅 */
+.story-review { border-top: 1px solid var(--border); padding-top: 12px; }
+.seg-box { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; background: #fafaf8; }
+.seg-num { font-size: 13px; font-weight: 600; }
+.seg-dur { font-size: 12px; color: var(--muted); margin-left: auto; }
+.seg-prompt { min-height: 80px; font-family: inherit; }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div>
+    <h1>天素罗视频流水线</h1>
+    <div class="sub">本地部署 · 从主题到成片</div>
+  </div>
+  <div style="display:flex; align-items:center; gap:10px;">
+    <span class="status-pill"><span class="dot" id="instDot"></span><span id="instText">检查中...</span></span>
+    <button id="btnPower" class="small">开机</button>
+    <button id="btnLib">角色仓库</button>
+  </div>
+</div>
+
+<div class="notice">
+  三个任务互相独立，可分别填写与提交；GPU 侧按显存自动排队串行生成（H3 单条约占 24G 显存，不真并发）。
+</div>
+
+<div id="tasks"></div>
+
+<!-- 角色仓库弹窗 -->
+<div class="modal-mask" id="libMask">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>角色仓库</h2>
+      <span class="close" id="libClose">&times;</span>
+    </div>
+    <div class="modal-body">
+      <div class="form-row">
+        <input type="text" id="libNewName" placeholder="新角色名称">
+        <button class="primary" id="libCreate">新增</button>
+      </div>
+      <div class="form-row">
+        <textarea id="libNewDesc" rows="3" placeholder="角色描述（约 100 字，写一些形象约束，如外观、材质、气质、动作习惯等）"></textarea>
+      </div>
+      <div class="char-grid" id="libGrid"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+// ============ 全局状态 ============
+const REF_MAX = 9;          // 参考图总数上限
+const CHAR_MAX = 1;         // 每角色图上限
+const ENV_MAX = 2;          // 环境图上限
+const DEFAULT_CHARS = 3;    // 默认展示 3 个角色块
+
+let instanceStatus = 'unknown';
+let tasks = [];              // 每个任务：{refs:[], audios:[], script:'', jobId:null, status}
+let characters = [];         // 角色仓库缓存
+
+// ============ 工具 ============
+function $(id) { return document.getElementById(id); }
+function el(tag, cls, html) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (html !== undefined) e.innerHTML = html;
+  return e;
+}
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  if (!r.ok) {
+    let msg = '请求失败';
+    try { msg = (await r.json()).detail || msg; } catch(e) {}
+    throw new Error(msg);
+  }
+  return r.json();
+}
+
+// ============ 实例控制 ============
+async function refreshInstance() {
+  try {
+    const d = await api('/api/instance/status');
+    instanceStatus = d.status;
+    const on = d.status === 'running';
+    $('instDot').className = 'dot ' + (on ? 'on' : 'off');
+    // 显示实例池状态
+    if (d.pool && d.pool.length > 0) {
+      const runningCount = d.pool.filter(p => p.status === 'running').length;
+      $('instText').textContent = on ? ('实例池 ' + runningCount + ' 个在线') : ('实例池 ' + d.pool.length + ' 个待机');
+      // 工具提示展示各实例
+      const tip = d.pool.map(p => {
+        const tag = p.priority === 0 ? '主力' : '备卡';
+        const st = p.status === 'running' ? '●在线' : (p.status === 'shutdown' ? '○待机' : p.status);
+        return tag + ' ' + (p.gpu_spec || '') + ' ' + (p.region || '') + ' ' + st;
+      }).join('\n');
+      $('instText').title = tip;
+    } else {
+      $('instText').textContent = on ? '实例运行中' : '实例已关机';
+    }
+    $('btnPower').textContent = on ? '关机' : '开机';
+  } catch(e) {
+    $('instText').textContent = '状态获取失败';
+  }
+}
+$('btnPower').onclick = async () => {
+  const on = instanceStatus === 'running';
+  try {
+    if (on) {
+      await api('/api/instance/power_off', {method:'POST'});
+      $('instText').textContent = '已关机';
+    } else {
+      $('instText').textContent = '开机中（约 1-2 分钟）...';
+      await api('/api/instance/power_on', {method:'POST'});
+      $('instText').textContent = '已开机';
+    }
+    refreshInstance();
+  } catch(e) { alert(e.message); }
+};
+
+// 心跳（看门狗）
+setInterval(() => { fetch('/api/heartbeat', {method:'POST'}).catch(()=>{}); }, 15000);
+setInterval(refreshInstance, 30000);
+window.addEventListener('beforeunload', () => { fetch('/api/heartbeat', {method:'POST', keepalive:true}).catch(()=>{}); });
+
+// ============ 任务卡片 ============
+function createTask(index) {
+  return {
+    index, refs: [], audios: [], script: '', status: 'idle', jobId: null,
+    mode: 'single',           // 'single'=单段模式, 'story'=故事模式
+    outline: '',              // 故事大纲
+    story: null,              // 拆段结果 {story_title, segments:[{id,duration_sec,summary,prompt}]}
+    segmentPaths: [],         // 故事模式各分段视频路径（用于预览下载）
+  };
+}
+function initTasks() {
+  for (let i = 0; i < 3; i++) tasks.push(createTask(i));
+  renderTasks();
+}
+function renderTasks() {
+  const container = $('tasks');
+  container.innerHTML = '';
+  tasks.forEach(t => container.appendChild(renderTaskCard(t)));
+}
+function renderTaskCard(t) {
+  const card = el('div', 'card');
+  const head = el('div', 'card-head');
+  const num = el('span', 'card-num', String(t.index + 1));
+  const title = el('span', 'card-title', '任务 ' + (t.index + 1));
+  const status = el('span', 'card-status', statusText(t));
+  status.className = 'card-status ' + (t.status === 'generating' ? 'running' : t.status === 'done' ? 'done' : t.status === 'failed' ? 'failed' : '');
+  head.appendChild(num); head.appendChild(title);
+
+  // 模式切换（单段 / 故事）
+  const modeSwitch = el('span', 'mode-switch');
+  const btnSingle = el('button', 'small mode-btn' + (t.mode === 'single' ? ' active' : ''), '单段');
+  const btnStory = el('button', 'small mode-btn' + (t.mode === 'story' ? ' active' : ''), '故事');
+  const busy = t.status === 'optimizing' || t.status === 'generating' || t.status === 'booting' || t.status === 'uploading' || t.status === 'compositing';
+  btnSingle.disabled = busy;
+  btnStory.disabled = busy;
+  btnSingle.onclick = () => { if (t.mode !== 'single') { t.mode = 'single'; t.status = 'idle'; renderTasks(); } };
+  btnStory.onclick = () => { if (t.mode !== 'story') { t.mode = 'story'; t.status = 'idle'; renderTasks(); } };
+  modeSwitch.appendChild(btnSingle); modeSwitch.appendChild(btnStory);
+  head.appendChild(modeSwitch);
+  head.appendChild(status);
+  card.appendChild(head);
+
+  if (t.status === 'idle' || t.status === 'editing' || t.status === 'optimizing' || t.status === 'reviewing') {
+    card.appendChild(renderEditor(t));
+  } else {
+    // 生成中/完成/失败：显示进度 + 结果
+    card.appendChild(renderProgress(t));
+  }
+  return card;
+}
+
+function statusText(t) {
+  const m = { idle:'空闲', editing:'编辑中', optimizing:'优化中', reviewing:'待确认',
+    booting:'开机中', uploading:'上传参考图', generating:'生成中', compositing:'拼接中', done:'已完成', failed:'失败' };
+  return m[t.status] || t.status;
+}
+
+function renderEditor(t) {
+  if (t.mode === 'story') return renderStoryEditor(t);
+  return renderSingleEditor(t);
+}
+
+function renderSingleEditor(t) {
+  const wrap = el('div');
+
+  // 参考图区
+  const refHead = el('div');
+  refHead.style.cssText = 'display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px;';
+  const used = t.refs.length;
+  const refLabel = el('span', 'section-label', '参考图 <span class="ref-count">（共 9 张上限 · 已用 ' + used + ' / 9）</span>');
+  const refRule = el('span', 'ref-rule', '每角色 1 张 · 环境最多 2 张');
+  refHead.appendChild(refLabel); refHead.appendChild(refRule);
+  wrap.appendChild(refHead);
+
+  // 角色块
+  let charCount = Math.max(1, t.refs.filter(r => r.kind === 'char').length);
+  charCount = Math.max(charCount, Math.min(DEFAULT_CHARS, charCount || 1));
+  const charBlocks = t.refs.filter(r => r.kind === 'char').length > 0 ? t.refs.filter(r => r.kind === 'char').length : charCount;
+  // 简化：渲染已有 char 块 + 一个"可添加"的 char 块
+  renderRefBlocks(wrap, t);
+
+  // 添加按钮
+  const addRow = el('div');
+  addRow.style.cssText = 'display:flex;gap:10px;margin-bottom:16px;';
+  const btnAddChar = el('button', 'small', '+ 添加角色');
+  btnAddChar.onclick = () => { t.refs.push({kind:'char', image:'', folder:''}); renderTasks(); };
+  if (t.refs.length >= REF_MAX) btnAddChar.disabled = true;
+  const btnAddEnv = el('button', 'small', '+ 添加环境图');
+  btnAddEnv.onclick = () => { if (envCount(t) < ENV_MAX) { t.refs.push({kind:'env', image:'', folder:''}); renderTasks(); } };
+  if (envCount(t) >= ENV_MAX) btnAddEnv.disabled = true;
+  addRow.appendChild(btnAddChar); addRow.appendChild(btnAddEnv);
+  wrap.appendChild(addRow);
+
+  // 音频
+  const audioLabel = el('div', 'section-label', '参考音频 <span style="font-weight:400;font-size:11px;color:var(--hint);">（实验性 · 可选）</span>');
+  wrap.appendChild(audioLabel);
+  const audioHint = el('div', 'ref-rule', '音色 / 音效风格参考，不承诺精确效果');
+  audioHint.style.marginBottom = '6px';
+  wrap.appendChild(audioHint);
+  const audioRow = el('div', 'audio-row');
+  audioRow.style.marginBottom = '16px';
+  t.audios.forEach((a, i) => {
+    const chip = el('span', 'audio-chip', '音频 ' + (i+1) + '（' + usageText(a.usage) + '）<span class="del">×</span>');
+    chip.querySelector('.del').onclick = () => { t.audios.splice(i,1); renderTasks(); };
+    audioRow.appendChild(chip);
+  });
+  const btnAddAudio = el('button', 'small', '+ 添加音频');
+  btnAddAudio.onclick = () => { t.audios.push({file:'', usage:'voice'}); renderTasks(); };
+  audioRow.appendChild(btnAddAudio);
+  wrap.appendChild(audioRow);
+
+  // 主题
+  const themeLabel = el('div', 'section-label', '创作主题');
+  wrap.appendChild(themeLabel);
+  const ta = el('textarea');
+  ta.placeholder = '例如：天素罗在雨天的草地上被风吹得滚来滚去，最后躲进一片大叶子下面';
+  ta.style.minHeight = '60px';
+  ta.value = t.theme || '';
+  ta.oninput = () => { t.theme = ta.value; };
+  wrap.appendChild(ta);
+
+  // 按钮
+  const btnRow = el('div');
+  btnRow.style.cssText = 'display:flex;gap:10px;margin-top:12px;align-items:center;';
+  const btnOpt = el('button', '', 'LLM 优化提示词');
+  btnOpt.disabled = t.status === 'optimizing';
+  btnOpt.onclick = () => optimizeTheme(t);
+  btnRow.appendChild(btnOpt);
+
+  const btnGen = el('button', 'primary', '提交生成');
+  btnGen.onclick = () => submitGenerate(t);
+  btnRow.appendChild(btnGen);
+
+  // 提交时若已有 script 且未重新优化则直接用
+  wrap.appendChild(btnRow);
+
+  // LLM 优化结果（就地审阅）
+  if (t.script) {
+    const box = el('div', 'optimize-box');
+    box.textContent = t.script;
+    wrap.appendChild(box);
+    const reviewRow = el('div');
+    reviewRow.style.cssText = 'display:flex;gap:10px;margin-top:10px;';
+    const btnRe = el('button', 'small', '重新优化');
+    btnRe.onclick = () => optimizeTheme(t);
+    const btnConfirm = el('button', 'primary small', '确认并生成');
+    btnConfirm.onclick = () => submitGenerate(t, true);
+    reviewRow.appendChild(btnRe); reviewRow.appendChild(btnConfirm);
+    wrap.appendChild(reviewRow);
+  }
+  return wrap;
+}
+
+// ============ 故事模式编辑器 ============
+function renderStoryEditor(t) {
+  const wrap = el('div');
+
+  // 参考图区（与单段模式共用同一套参考图槽位）
+  const refHead = el('div');
+  refHead.style.cssText = 'display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px;';
+  const used = t.refs.length;
+  refHead.appendChild(el('span', 'section-label', '参考图 <span class="ref-count">（共 9 张上限 · 已用 ' + used + ' / 9）</span>'));
+  refHead.appendChild(el('span', 'ref-rule', '每角色 1 张 · 环境最多 2 张'));
+  wrap.appendChild(refHead);
+  renderRefBlocks(wrap, t);
+
+  const addRow = el('div');
+  addRow.style.cssText = 'display:flex;gap:10px;margin-bottom:16px;';
+  const btnAddChar = el('button', 'small', '+ 添加角色');
+  btnAddChar.onclick = () => { t.refs.push({kind:'char', image:'', folder:''}); renderTasks(); };
+  if (t.refs.length >= REF_MAX) btnAddChar.disabled = true;
+  const btnAddEnv = el('button', 'small', '+ 添加环境图');
+  btnAddEnv.onclick = () => { if (envCount(t) < ENV_MAX) { t.refs.push({kind:'env', image:'', folder:''}); renderTasks(); } };
+  if (envCount(t) >= ENV_MAX) btnAddEnv.disabled = true;
+  addRow.appendChild(btnAddChar); addRow.appendChild(btnAddEnv);
+  wrap.appendChild(addRow);
+
+  // 故事大纲
+  wrap.appendChild(el('div', 'section-label', '故事大纲'));
+  const outlineHint = el('div', 'ref-rule', '写故事大体走向即可，LLM 会自动拆成合适段数');
+  outlineHint.style.marginBottom = '6px';
+  wrap.appendChild(outlineHint);
+  const taOutline = el('textarea');
+  taOutline.placeholder = '例如：天素罗大冒险——天素罗发现魔王，一路闯关，最后打败魔王';
+  taOutline.style.minHeight = '60px';
+  taOutline.value = t.outline || '';
+  taOutline.oninput = () => { t.outline = taOutline.value; };
+  wrap.appendChild(taOutline);
+
+  // 拆段按钮
+  const btnRow = el('div');
+  btnRow.style.cssText = 'display:flex;gap:10px;margin-top:12px;align-items:center;';
+  const btnOpt = el('button', '', 'LLM 智能拆段');
+  btnOpt.disabled = t.status === 'optimizing';
+  btnOpt.onclick = () => optimizeStory(t);
+  btnRow.appendChild(btnOpt);
+  wrap.appendChild(btnRow);
+
+  // 拆段结果审阅区
+  if (t.story && t.story.segments) {
+    wrap.appendChild(renderStoryReview(t));
+  }
+
+  return wrap;
+}
+
+function renderStoryReview(t) {
+  const wrap = el('div', 'story-review');
+  wrap.style.marginTop = '12px';
+
+  const titleBar = el('div');
+  titleBar.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;';
+  titleBar.appendChild(el('span', 'section-label', '「' + (t.story.story_title || '未命名故事') + '」拆成 ' + t.story.segments.length + ' 段'));
+  const btnRe = el('button', 'small', '重新拆段');
+  btnRe.onclick = () => optimizeStory(t);
+  titleBar.appendChild(btnRe);
+  wrap.appendChild(titleBar);
+
+  // 每段卡片：摘要 + 可编辑 prompt
+  t.story.segments.forEach((seg, i) => {
+    const segBox = el('div', 'seg-box');
+    const segHead = el('div', 'seg-head');
+    segHead.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:6px;';
+    segHead.appendChild(el('span', 'seg-num', '第 ' + (i + 1) + ' 段'));
+    segHead.appendChild(el('span', 'seg-dur', seg.duration_sec + ' 秒'));
+    const delBtn = el('button', 'small danger', '删除');
+    delBtn.onclick = () => { t.story.segments.splice(i, 1); renderTasks(); };
+    segHead.appendChild(delBtn);
+    segBox.appendChild(segHead);
+
+    // 摘要（可编辑）
+    const sumLabel = el('div', 'ref-rule', '摘要');
+    segBox.appendChild(sumLabel);
+    const sumInput = el('input');
+    sumInput.type = 'text';
+    sumInput.value = seg.summary || '';
+    sumInput.oninput = () => { seg.summary = sumInput.value; };
+    segBox.appendChild(sumInput);
+
+    // 完整提示词（可编辑）
+    const promptLabel = el('div', 'ref-rule', '完整提示词（可修改）');
+    promptLabel.style.marginTop = '6px';
+    segBox.appendChild(promptLabel);
+    const promptTa = el('textarea', 'seg-prompt');
+    promptTa.value = seg.prompt || '';
+    promptTa.oninput = () => { seg.prompt = promptTa.value; };
+    segBox.appendChild(promptTa);
+
+    wrap.appendChild(segBox);
+  });
+
+  // 添加段 / 确认生成
+  const actionRow = el('div');
+  actionRow.style.cssText = 'display:flex;gap:10px;margin-top:12px;';
+  const btnAddSeg = el('button', 'small', '+ 添加一段');
+  btnAddSeg.onclick = () => {
+    t.story.segments.push({id: t.story.segments.length + 1, duration_sec: 6, summary: '', prompt: ''});
+    renderTasks();
+  };
+  actionRow.appendChild(btnAddSeg);
+  const btnConfirm = el('button', 'primary', '确认并生成故事');
+  btnConfirm.onclick = () => submitStoryGenerate(t);
+  actionRow.appendChild(btnConfirm);
+  wrap.appendChild(actionRow);
+
+  return wrap;
+}
+
+function usageText(u) { return {voice:'音色', original:'原声', music:'音乐'}[u] || u; }
+
+function envCount(t) { return t.refs.filter(r => r.kind === 'env').length; }
+
+function renderRefBlocks(wrap, t) {
+  // 分角色块和环境块
+  const charRefs = t.refs.filter(r => r.kind === 'char');
+  const envRefs = t.refs.filter(r => r.kind === 'env');
+  // 若没有任何 char 块，默认渲染一个空 char 块（占位，不存入 refs）
+  const charBlocks = charRefs.length > 0 ? charRefs : [{kind:'char', image:'', folder:'', _placeholder:true}];
+
+  const charRow = el('div', 'char-row');
+  charBlocks.forEach((r, ci) => {
+    const block = el('div', 'ref-block');
+    const head = el('div', 'ref-block-head');
+    const title = el('span', 'ref-block-title', '角色 ' + (ci + 1));
+    head.appendChild(title);
+    block.appendChild(head);
+    const imgs = el('div', 'ref-imgs');
+    if (r.image) {
+      const src = r.folder ? '/api/characters/' + encodeURIComponent(r.folder) + '/image/' + encodeURIComponent(r.image)
+                           : '/api/upload/' + encodeURIComponent(r.image);
+      imgs.appendChild(makeThumb(src, () => { removeRef(t, r); }));
+    } else if (!r._placeholder) {
+      const add = el('div', 'ref-add', '+');
+      add.onclick = () => pickImageFor(t, r);
+      imgs.appendChild(add);
+    } else {
+      const add = el('div', 'ref-add', '+');
+      add.onclick = () => addFirstChar(t, ci);
+      imgs.appendChild(add);
+    }
+    block.appendChild(imgs);
+    const btnRow = el('div', 'btn-row');
+    const btnLib = el('button', 'small', '从仓库');
+    btnLib.onclick = () => pickFromLib(t, r);
+    btnRow.appendChild(btnLib);
+    if (!r._placeholder) {
+      const btnDel = el('button', 'small danger', '删除');
+      btnDel.onclick = () => removeCharBlock(t, r);
+      btnRow.appendChild(btnDel);
+    }
+    block.appendChild(btnRow);
+    charRow.appendChild(block);
+  });
+  wrap.appendChild(charRow);
+
+  // 环境块
+  const envBlock = el('div', 'ref-block');
+  const envHead = el('div', 'ref-block-head');
+  envHead.appendChild(el('span', 'ref-block-title', '环境'));
+  envBlock.appendChild(envHead);
+  const envImgs = el('div', 'ref-imgs');
+  envRefs.forEach(r => {
+    if (r.image) {
+      const src = '/api/upload/' + encodeURIComponent(r.image);
+      envImgs.appendChild(makeThumb(src, () => removeRef(t, r)));
+    } else {
+      const add = el('div', 'ref-add', '+');
+      add.onclick = () => pickImageFor(t, r);
+      envImgs.appendChild(add);
+    }
+  });
+  if (envRefs.length < ENV_MAX) {
+    const add = el('div', 'ref-add', '+');
+    add.onclick = () => { t.refs.push({kind:'env', image:'', folder:''}); renderTasks(); };
+    envImgs.appendChild(add);
+  }
+  envBlock.appendChild(envImgs);
+  wrap.appendChild(envBlock);
+}
+
+function makeThumb(src, onDel) {
+  const t = el('div', 'ref-thumb');
+  const img = el('img');
+  img.src = src;
+  t.appendChild(img);
+  const del = el('span', 'del', '×');
+  del.onclick = onDel;
+  t.appendChild(del);
+  return t;
+}
+
+function removeRef(t, r) {
+  const i = t.refs.indexOf(r);
+  if (i >= 0) t.refs.splice(i, 1);
+  renderTasks();
+}
+function removeCharBlock(t, r) {
+  const i = t.refs.indexOf(r);
+  if (i >= 0) t.refs.splice(i, 1);
+  renderTasks();
+}
+function addFirstChar(t, ci) {
+  t.refs.push({kind:'char', image:'', folder:''});
+  renderTasks();
+}
+
+// 从角色仓库选图
+let pickTarget = null;
+function pickFromLib(t, r) {
+  pickTarget = {t, r};
+  openLib(true);
+}
+function pickImageFor(t, r) {
+  // 直接上传文件
+  const inp = el('input');
+  inp.type = 'file';
+  inp.accept = 'image/*';
+  inp.onchange = async () => {
+    const f = inp.files[0];
+    if (!f) return;
+    const fd = new FormData();
+    fd.append('file', f);
+    fd.append('kind', r.kind);
+    try {
+      const d = await api('/api/upload', {method:'POST', body:fd});
+      r.image = d.filename;
+      r.folder = '';
+      renderTasks();
+    } catch(e) { alert(e.message); }
+  };
+  inp.click();
+}
+
+// ============ LLM 优化 + 生成 ============
+async function optimizeTheme(t) {
+  if (!t.theme || !t.theme.trim()) { alert('请先填写创作主题'); return; }
+  t.status = 'optimizing';
+  renderTasks();
+  try {
+    const refCount = t.refs.filter(r => r.image).length;
+    const d = await api('/api/optimize', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({theme: t.theme, ref_image_count: refCount}),
+    });
+    t.script = d.script;
+    t.status = 'reviewing';
+  } catch(e) {
+    t.status = 'editing';
+    alert('优化失败：' + e.message);
+  }
+  renderTasks();
+}
+
+async function submitGenerate(t, confirmed) {
+  // 若无 script，先优化
+  if (!t.script) {
+    await optimizeTheme(t);
+    if (!t.script) return;
+    return; // 优化后进入审阅态，等用户点确认
+  }
+  if (!t.theme || !t.theme.trim()) { alert('请填写创作主题'); return; }
+
+  t.status = 'booting';
+  renderTasks();
+  try {
+    const refImages = t.refs.filter(r => r.image).map(r => ({kind:r.kind, image:r.image, folder:r.folder||''}));
+    const refAudios = t.audios.filter(a => a.file).map(a => ({file:a.file, usage:a.usage}));
+    const d = await api('/api/generate', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({theme: t.theme, ref_images: refImages, ref_audios: refAudios, script: t.script}),
+    });
+    t.jobId = d.job_id;
+    pollTask(t);
+  } catch(e) {
+    t.status = 'editing';
+    alert('提交失败：' + e.message);
+    renderTasks();
+  }
+}
+
+// ============ 故事模式：拆段 + 生成 ============
+async function optimizeStory(t) {
+  if (!t.outline || !t.outline.trim()) { alert('请先填写故事大纲'); return; }
+  t.status = 'optimizing';
+  renderTasks();
+  try {
+    const refCount = t.refs.filter(r => r.image).length;
+    const d = await api('/api/story/optimize', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({outline: t.outline, ref_image_count: refCount}),
+    });
+    t.story = { story_title: d.story_title, segments: d.segments };
+    t.status = 'reviewing';
+  } catch(e) {
+    t.status = 'editing';
+    alert('拆段失败：' + e.message);
+  }
+  renderTasks();
+}
+
+async function submitStoryGenerate(t) {
+  if (!t.story || !t.story.segments || t.story.segments.length === 0) {
+    alert('请先做智能拆段'); return;
+  }
+  // 过滤掉空的段
+  const segs = t.story.segments.filter(s => s.prompt && s.prompt.trim());
+  if (segs.length === 0) { alert('没有有效的分段提示词'); return; }
+
+  t.status = 'booting';
+  renderTasks();
+  try {
+    const refImages = t.refs.filter(r => r.image).map(r => ({kind:r.kind, image:r.image, folder:r.folder||''}));
+    const refAudios = t.audios.filter(a => a.file).map(a => ({file:a.file, usage:a.usage}));
+    const d = await api('/api/story/generate', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({outline: t.outline, segments: segs, ref_images: refImages, ref_audios: refAudios}),
+    });
+    t.jobId = d.job_id;
+    pollTask(t);
+  } catch(e) {
+    t.status = 'editing';
+    alert('提交失败：' + e.message);
+    renderTasks();
+  }
+}
+
+function renderProgress(t) {
+  const wrap = el('div');
+  const msg = el('div', 'muted', statusText(t));
+  wrap.appendChild(msg);
+  const prog = el('div', 'progress');
+  const bar = el('div');
+  const pct = {booting:10, uploading:25, generating:60, compositing:85, done:100, failed:100}[t.status] || 30;
+  bar.style.width = pct + '%';
+  prog.appendChild(bar);
+  wrap.appendChild(prog);
+  if (t.outputPath) {
+    const vb = el('div', 'video-box');
+    const v = el('video');
+    v.controls = true;
+    v.src = (t.mode === 'story' ? '/api/video/' : '/api/video/') + t.jobId + '?t=' + Date.now();
+    vb.appendChild(v);
+    wrap.appendChild(vb);
+    const dl = el('div');
+    dl.style.cssText = 'display:flex;gap:10px;margin-top:10px;';
+    const a = el('a', '');
+    a.href = '/api/video/' + t.jobId;
+    a.download = '成片.mp4';
+    const btn = el('button', 'primary small', '下载成片');
+    btn.onclick = () => { a.click(); };
+    dl.appendChild(btn);
+    const btnReset = el('button', 'small', '清空重新创作');
+    btnReset.onclick = () => { resetTask(t); };
+    dl.appendChild(btnReset);
+    wrap.appendChild(dl);
+
+    // 故事模式：额外展示各分段独立视频
+    if (t.mode === 'story' && t.segmentPaths && t.segmentPaths.length > 0) {
+      const segLabel = el('div', 'section-label');
+      segLabel.style.cssText = 'margin-top:14px;';
+      segLabel.textContent = '各分段（可单独下载）';
+      wrap.appendChild(segLabel);
+      t.segmentPaths.forEach((sp, i) => {
+        const segRow = el('div');
+        segRow.style.cssText = 'display:flex;align-items:center;gap:10px;margin-bottom:8px;';
+        segRow.appendChild(el('span', 'muted', '第 ' + (i + 1) + ' 段'));
+        const sv = el('video');
+        sv.controls = true;
+        sv.style.cssText = 'max-width:200px;max-height:120px;border-radius:6px;background:#000;';
+        sv.src = '/api/story/segment/' + t.jobId + '?index=' + i + '&t=' + Date.now();
+        segRow.appendChild(sv);
+        const sa = el('a', '');
+        sa.href = '/api/story/segment/' + t.jobId + '?index=' + i;
+        sa.download = '分段' + (i + 1) + '.mp4';
+        const sbtn = el('button', 'small', '下载');
+        sbtn.onclick = () => { sa.click(); };
+        segRow.appendChild(sbtn);
+        wrap.appendChild(segRow);
+      });
+    }
+  } else if (t.status === 'failed') {
+    const err = el('div', 'error-text', t.message || '生成失败');
+    wrap.appendChild(err);
+    const btnRetry = el('button', 'small', '返回修改');
+    btnRetry.onclick = () => { t.status='editing'; renderTasks(); };
+    wrap.appendChild(btnRetry);
+  }
+  return wrap;
+}
+
+function resetTask(t) {
+  t.script = '';
+  t.outline = '';
+  t.story = null;
+  t.segmentPaths = [];
+  t.status = 'idle';
+  t.jobId = null;
+  t.outputPath = null;
+  t.refs = [];
+  t.audios = [];
+  renderTasks();
+}
+
+function pollTask(t) {
+  const timer = setInterval(async () => {
+    try {
+      const d = await api('/api/generate/' + t.jobId);
+      // 映射状态
+      const s = d.status;
+      if (s === 'done') {
+        t.status = 'done';
+        t.outputPath = d.output_path || (d.subs && d.subs[0] && d.subs[0].output_path);
+        if (d.segment_paths) t.segmentPaths = d.segment_paths;
+        clearInterval(timer);
+      }
+      else if (s === 'failed') { t.status = 'failed'; t.message = d.message; clearInterval(timer); }
+      else if (s === 'writing') t.status = 'uploading';
+      else if (s === 'uploading') t.status = 'uploading';
+      else if (s === 'generating') t.status = 'generating';
+      else if (s === 'compositing') t.status = 'compositing';
+      else if (s === 'booting') t.status = 'booting';
+      else t.status = 'generating';
+      renderTasks();
+    } catch(e) { clearInterval(timer); }
+  }, 3000);
+}
+
+// ============ 角色仓库弹窗 ============
+async function loadLib() {
+  try { characters = (await api('/api/characters')).characters; } catch(e) { characters = []; }
+}
+function openLib(pickMode) {
+  $('libMask').classList.add('show');
+  renderLib(pickMode);
+}
+function closeLib() { $('libMask').classList.remove('show'); pickTarget = null; }
+$('libClose').onclick = closeLib;
+$('libMask').onclick = (e) => { if (e.target === $('libMask')) closeLib(); };
+$('btnLib').onclick = () => { loadLib().then(() => openLib(false)); };
+
+function renderLib(pickMode) {
+  const grid = $('libGrid');
+  grid.innerHTML = '';
+  if (characters.length === 0) {
+    grid.appendChild(el('div', 'muted', '暂无角色，先在上方新增一个。'));
+  }
+  characters.forEach(c => {
+    const card = el('div', 'char-card');
+    const thumb = el('div', 'thumb');
+    if (c.images && c.images.length > 0) {
+      const img = el('img');
+      img.src = '/api/characters/' + encodeURIComponent(c.folder) + '/image/' + encodeURIComponent(c.images[0]);
+      thumb.appendChild(img);
+    } else {
+      thumb.textContent = '无图';
+    }
+    card.appendChild(thumb);
+    card.appendChild(el('div', 'char-name', c.name));
+    card.appendChild(el('div', 'char-desc', c.description + (c.image_count ? ' · ' + c.image_count + ' 张图' : '')));
+    const actions = el('div', 'actions');
+    if (pickMode) {
+      const btnUse = el('button', 'small primary', '使用此角色');
+      btnUse.onclick = () => useCharFromLib(c);
+      actions.appendChild(btnUse);
+    }
+    const btnUpload = el('button', 'small', '传图');
+    btnUpload.onclick = () => uploadToChar(c);
+    actions.appendChild(btnUpload);
+    const btnDel = el('button', 'small danger', '删除');
+    btnDel.onclick = async () => { if(confirm('删除角色「'+c.name+'」？')) { await api('/api/characters/'+encodeURIComponent(c.folder), {method:'DELETE'}); await loadLib(); renderLib(pickMode); } };
+    actions.appendChild(btnDel);
+    card.appendChild(actions);
+    grid.appendChild(card);
+  });
+}
+
+function useCharFromLib(c) {
+  if (!pickTarget) return;
+  const {t, r} = pickTarget;
+  if (c.images && c.images.length > 0) {
+    r.image = c.images[0];
+    r.folder = c.folder;
+  }
+  closeLib();
+  renderTasks();
+}
+
+function uploadToChar(c) {
+  const inp = el('input');
+  inp.type = 'file';
+  inp.accept = 'image/*';
+  inp.onchange = async () => {
+    const f = inp.files[0];
+    if (!f) return;
+    const fd = new FormData();
+    fd.append('file', f);
+    try {
+      await api('/api/characters/' + encodeURIComponent(c.folder) + '/image', {method:'POST', body:fd});
+      await loadLib();
+      renderLib(pickTarget ? true : false);
+    } catch(e) { alert(e.message); }
+  };
+  inp.click();
+}
+
+$('libCreate').onclick = async () => {
+  const name = $('libNewName').value.trim();
+  if (!name) { alert('请输入角色名称'); return; }
+  const fd = new FormData();
+  fd.append('name', name);
+  fd.append('description', $('libNewDesc').value.trim());
+  try {
+    await api('/api/characters', {method:'POST', body:fd});
+    $('libNewName').value = '';
+    $('libNewDesc').value = '';
+    await loadLib();
+    renderLib(pickTarget ? true : false);
+  } catch(e) { alert(e.message); }
+};
+
+// ============ 启动 ============
+refreshInstance();
+initTasks();
+loadLib();
+</script>
+</body>
+</html>
