@@ -22,89 +22,67 @@ from openai import OpenAI
 import config
 
 
-SYSTEM_PROMPT = f"""你是一位专业的 AI 视频剧本导演，专为 MiniMax H3（参考图生视频）工作流撰写结构化剧本。
-
-【主角设定——必须严格遵守，这是全片成败关键】
-主角：{config.CHARACTER_ANCHOR}
-
-【角色一致性铁律——每一个镜头、每一句描述都要反复强调】
+_FORMAT = f"""为 MiniMax H3 撰写可独立生成的 Zealman 视频剧本。
+主角 {config.CHARACTER_NAME}。{config.CHARACTER_ANCHOR}
 {config.CONSISTENCY_EMPHASIS}
-
-【内容红线——必须遵守】
 {config.CONTENT_REDLINE}
-
-【输出格式——严格按以下英文标题分段的纯文本，不要用 markdown 标题符号】
+使用下列六个英文标题，画面描述用英文，台词按用户要求。每段时间从零开始。
 
 subject_definitions:
-<Subject 1> is the {config.CHARACTER_NAME} in <Picture 1>, with ...（描述主角外貌时必须强调其反特征：毛绒球体，不是鸡不是鸭，没有嘴/翅膀/尾巴/鼻子/手/脚趾，若有多张不同角度的定妆图，可分别绑定 <Picture 1>/<Picture 2> 等）
-（若有场景/其他角色，继续 <Subject 2>、<Subject 3>... 每个 Subject 绑定一张 <Picture N>）
-
+按 <Subject 1> 等编号描述主体。只按实际参考图顺序绑定 <Picture N>，区分角色、道具和环境。不要假设不同图片都是同一角色。
 summary:
-[reference generation] Create a {config.TOTAL_DURATION_MIN}-{config.TOTAL_DURATION_MAX}-second cinematic video ...（一句话概括整段视频）
-
+[reference generation] Create a N-second cinematic video ... 用实际秒数和一句话概述。
 retention_analysis:
-<Subject 1> (appears in [Shot 1], [Shot 2]...): fully_preserved - keeps ...（列出该角色在哪些镜头出现、必须保持哪些特征）
-
+按主体列出出现的 [Shot N] 和 fully_preserved 特征。
 detailed_description:
-（一段整体风格描述）
-[Shot 1] ...（画面描述，可加台词：<d>[Chinese] 台词</d>，带精确时间戳如 At 00:03.300）
-[Shot 2] At 00:XX.XXX, ...（后续镜头，用 match on action / eyeline match 等转场词衔接）
-
+写明风格，[Shot 1] 起按时间顺序描述动作、运镜和转场，标时间如 At 00:03.300。中文对白用 <d>[Chinese] 台词</d>。
 overall_soundscape:
-（环境音描述）
-
+环境音与音效。
 non_diegetic_music:
-（配乐描述）
-
-【规则】
-1. 参考图编号 <Picture N> 从 1 开始，按用户提供的参考图顺序绑定；用户没提供足够参考图时，只写你确定有的角色。
-2. 总时长控制在 {config.TOTAL_DURATION_MIN}-{config.TOTAL_DURATION_MAX} 秒，分 2-5 个 [Shot]。
-3. 台词用 <d>[Chinese] ...</d> 包裹，环境音和配乐按需填写。
-4. retention_analysis 是角色一致性关键，务必详细列出每个角色在哪些镜头、保持哪些外貌/服装特征。
-5. 只输出剧本正文，不要输出任何额外解释。
+配乐或无配乐。
+"""
+SYSTEM_PROMPT = _FORMAT + f"只输出一份纯文本剧本，{config.TOTAL_DURATION_MIN}–{config.TOTAL_DURATION_MAX} 秒，2–5 个镜头。"
+STORY_SYSTEM_PROMPT = _FORMAT + f"""
+按情节拆成 {config.STORY_SEGMENT_MIN}–{config.STORY_SEGMENT_MAX} 段，场景、动作和角色跨段衔接。
+每段 {config.STORY_SEGMENT_DURATION_MIN}–{config.STORY_SEGMENT_DURATION_MAX} 秒，总计最多 {config.STORY_TOTAL_DURATION_MAX} 秒。
+只输出 JSON 对象，含 story_title、total_segments、segments。segments 按时间排序，
+每项包含 id（从 1 开始）、duration_sec（整数）、summary（中文一句话）和 prompt（上述完整六段剧本，换行用 \\n 转义）。
 """
 
 
-def _resolve_base_url() -> str:
-    """返回 LLM base_url。
-
-    若 config.LLM_BASE_URL 已显式配置则直接用它；
-    否则自动通过 SSH 隧道把实例上的 LLM 端口映射到本机。
-    """
-    if config.LLM_BASE_URL:
-        return config.LLM_BASE_URL
-    import llm_tunnel
-    return llm_tunnel.ensure_tunnel(
-        remote_port=config.LLM_REMOTE_PORT,
-        local_port=config.LLM_LOCAL_PORT,
-    )
+def _reference_hint(count, kinds=None):
+    if not count:
+        return "无参考图，用文字定义主体，不写任何图片编号。"
+    if kinds:
+        return "按以下顺序绑定，具体对象以用户描述为准：" + "，".join(
+            f"<Picture {i}> {'环境' if k == 'env' else '角色或道具'}"
+            for i, k in enumerate(kinds, 1))
+    return f"共 {count} 张图，只能按顺序从 <Picture 1> 绑定到 <Picture {count}>。"
 
 
-def _build_client():
-    base_url = _resolve_base_url()
-    return OpenAI(base_url=base_url, api_key=config.LLM_API_KEY, timeout=600)
+def _complete(system, user, instance_uuid):
+    import httpx
+    url = config.LLM_BASE_URL
+    if not url:
+        import llm_tunnel
+        url = llm_tunnel.ensure_tunnel(instance_uuid=instance_uuid)
+    with OpenAI(base_url=url, api_key=config.LLM_API_KEY, timeout=600, max_retries=0,
+                http_client=httpx.Client(trust_env=bool(config.LLM_BASE_URL), timeout=600)) as client:
+        resp = client.chat.completions.create(
+            model=config.LLM_MODEL,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            temperature=0.8,
+        )
+    text = (resp.choices[0].message.content or "").strip()
+    if not text or resp.choices[0].finish_reason == "length":
+        raise ValueError("编剧结果为空或被截断，请缩短输入后重试")
+    return text
 
 
-def generate_script(theme: str, ref_image_count: int = 1) -> str:
-    """输入创作主题，输出 Zealman 结构化剧本全文（字符串）。
-
-    ref_image_count: 用户实际提供的天素罗参考图数量，用于 <Picture N> 绑定提示。
-    """
-    client = _build_client()
-
-    user_msg = f"创作主题：{theme}\n\n用户提供了 {ref_image_count} 张{config.CHARACTER_NAME}参考图，请按顺序用 <Picture 1> 到 <Picture {ref_image_count}> 绑定。"
-
-    resp = client.chat.completions.create(
-        model=config.LLM_MODEL,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_msg},
-        ],
-        temperature=0.8,
-    )
-
-    script = resp.choices[0].message.content.strip()
-    return script
+def generate_script(theme, ref_image_count=0, *, kinds=None, instance_uuid=None, duration=None):
+    hint = _reference_hint(ref_image_count, kinds)
+    duration_hint = f"\n全片时长 {duration} 秒。" if duration else ""
+    return _complete(SYSTEM_PROMPT, f"创作主题：{theme}\n{hint}{duration_hint}", instance_uuid)
 
 
 def parse_script_to_segments(script: str) -> dict:
@@ -157,89 +135,24 @@ def save_script(script: str, path=None) -> str:
 
 # ============ 故事模式：大纲 → 拆段 ============
 
-STORY_SYSTEM_PROMPT = f"""你是一位专业的 AI 视频剧本导演，专为 MiniMax H3（参考图生视频）工作流做故事拆段。
-
-【任务】
-用户会给你一个故事大纲（可能很简短，如"天素罗大冒险，最后打败魔王"）。
-你需要把它智能地拆分成多个连续的段落（segment），每个段落对应一段可独立生成的视频。
-
-【主角设定——必须严格遵守，这是全片成败关键】
-主角：{config.CHARACTER_ANCHOR}
-
-【角色一致性铁律——每一个段落的描述都要反复强调】
-{config.CONSISTENCY_EMPHASIS}
-
-【内容红线——必须遵守】
-{config.CONTENT_REDLINE}
-
-【拆段规则】
-1. 段数由你根据故事复杂度智能决定，范围 {config.STORY_SEGMENT_MIN}-{config.STORY_SEGMENT_MAX} 段。简单故事少拆，复杂故事多拆。
-2. 每段是一个相对完整的情节节拍（起承转合中的一环），段与段之间要有情节推进和衔接。
-3. 每段时长 {config.STORY_SEGMENT_DURATION_MIN}-{config.STORY_SEGMENT_DURATION_MAX} 秒，总时长不超过 {config.STORY_TOTAL_DURATION_MAX} 秒。
-4. 每段的 prompt 要写成一个完整的 Zealman H3 结构化剧本，包含以下段落（与单段模式格式一致）：
-   subject_definitions / summary / retention_analysis / detailed_description / overall_soundscape / non_diegetic_music
-5. 每段 prompt 里都要完整重申主角的反特征（不是鸡不是鸭、没有嘴/翅膀/尾巴/鼻子/手/脚趾），宁可重复啰嗦不可省略。
-
-【输出格式——严格 JSON，不要输出任何额外文字或 markdown】
-{{
-  "story_title": "故事标题",
-  "total_segments": 3,
-  "segments": [
-    {{
-      "id": 1,
-      "duration_sec": 6,
-      "summary": "一句话概括这一段的情节（供用户快速审阅）",
-      "prompt": "这一段完整的 Zealman H3 结构化剧本（含 subject_definitions/summary/retention_analysis/detailed_description/overall_soundscape/non_diegetic_music 六段）"
-    }},
-    {{
-      "id": 2,
-      "duration_sec": 8,
-      "summary": "……",
-      "prompt": "……"
-    }}
-  ]
-}}
-
-【注意】
-- 只输出上述 JSON，不要输出 markdown 代码块标记、不要输出解释。
-- segments 数组按故事时间顺序排列。
-- prompt 字段里可以包含换行符（JSON 字符串用 \\n 表示）。
-"""
+def generate_story_segments(outline, ref_image_count=0, *, kinds=None, instance_uuid=None):
+    hint = _reference_hint(ref_image_count, kinds)
+    return _parse_story_json(_complete(STORY_SYSTEM_PROMPT, f"故事大纲：{outline}\n{hint}", instance_uuid))
 
 
-def generate_story_segments(outline: str, ref_image_count: int = 1) -> dict:
-    """输入故事大纲，让 LLM 智能拆分成 N 段，每段含 summary + 完整 prompt。
-
-    返回 dict：
-    {
-      "story_title": str,
-      "total_segments": int,
-      "segments": [
-        {"id": 1, "duration_sec": 6, "summary": "...", "prompt": "..."},
-        ...
-      ]
-    }
-    """
-    client = _build_client()
-
-    user_msg = (
-        f"故事大纲：{outline}\n\n"
-        f"用户提供了 {ref_image_count} 张{config.CHARACTER_NAME}参考图，"
-        f"每段的 subject_definitions 里请按顺序用 <Picture 1> 到 <Picture {ref_image_count}> 绑定。\n\n"
-        f"请把这个故事智能拆分成合适的段数，输出 JSON。"
-    )
-
-    resp = client.chat.completions.create(
-        model=config.LLM_MODEL,
-        messages=[
-            {"role": "system", "content": STORY_SYSTEM_PROMPT},
-            {"role": "user", "content": user_msg},
-        ],
-        temperature=0.8,
-    )
-
-    content = resp.choices[0].message.content.strip()
-    return _parse_story_json(content)
+def validate_segments(segments):
+    if not isinstance(segments, list) or not config.STORY_SEGMENT_MIN <= len(segments) <= config.STORY_SEGMENT_MAX:
+        raise ValueError("故事需要 2–6 段")
+    total = 0
+    for i, seg in enumerate(segments, 1):
+        if not isinstance(seg, dict) or not isinstance(seg.get("prompt"), str) or not seg["prompt"].strip():
+            raise ValueError(f"第 {i} 段缺少剧本")
+        duration = seg.get("duration_sec")
+        if type(duration) is not int or not config.STORY_SEGMENT_DURATION_MIN <= duration <= config.STORY_SEGMENT_DURATION_MAX:
+            raise ValueError(f"第 {i} 段时长必须为 4–10 整秒")
+        total += duration
+    if total > config.STORY_TOTAL_DURATION_MAX:
+        raise ValueError(f"故事共 {total} 秒，超过 {config.STORY_TOTAL_DURATION_MAX} 秒上限")
 
 
 def _parse_story_json(content: str) -> dict:
@@ -270,21 +183,10 @@ def _parse_story_json(content: str) -> dict:
     if not segments:
         raise ValueError("LLM 未返回任何分段（segments 为空）")
 
-    # 规范化：补 id、约束段数和时长
+    validate_segments(segments)
     total = len(segments)
-    total = max(config.STORY_SEGMENT_MIN, min(config.STORY_SEGMENT_MAX, total))
-    normalized = []
-    for i, seg in enumerate(segments[:total], start=1):
-        dur = int(seg.get("duration_sec") or 0)
-        dur = max(config.STORY_SEGMENT_DURATION_MIN,
-                  min(config.STORY_SEGMENT_DURATION_MAX, dur)) if dur else config.STORY_SEGMENT_DURATION_MIN
-        normalized.append({
-            "id": i,
-            "duration_sec": dur,
-            "summary": (seg.get("summary") or "").strip(),
-            "prompt": (seg.get("prompt") or "").strip(),
-        })
-
+    normalized = [dict(seg, id=i, summary=str(seg.get("summary") or ""))
+                  for i, seg in enumerate(segments, 1)]
     return {
         "story_title": data.get("story_title") or "未命名故事",
         "total_segments": total,

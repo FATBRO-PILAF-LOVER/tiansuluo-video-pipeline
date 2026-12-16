@@ -14,13 +14,15 @@ import os
 import time
 import threading
 import uuid
-import traceback
+import json
+from pathlib import Path
+from typing import Literal
 import shutil
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import config
 import autodl_control as ac
@@ -30,49 +32,56 @@ import module3_生成 as m3
 import module4_拼接 as module4
 import character_lib as clib
 
-app = FastAPI(title="天素罗视频流水线", version="0.3.0")
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.1")
 
 
-def _ensure_llm_ready():
-    """确保编剧 LLM 服务可用。
-
-    实例池切换后，选中的实例可能尚未部署 LLM 服务（例如切到备卡/新实例）。
-    这里做「检测 → 必要时部署」兜底：
-    1. 若已显式配置 LLM_BASE_URL，直接返回（用户自管 LLM）
-    2. 尝试走 SSH 隧道探测本机 8001 是否有 LLM 响应
-    3. 不可用则调用 deploy_llm.main() 一键部署（幂等，复用镜像内置 GGUF）
-    """
-    import socket as _socket
-
-    # 显式配置了 LLM 地址则跳过
-    if config.LLM_BASE_URL:
-        return
-
-    def _local_llm_alive():
-        s = _socket.socket()
-        s.settimeout(1)
-        try:
-            s.connect(("127.0.0.1", config.LLM_LOCAL_PORT))
-            s.close()
-            return True
-        except Exception:
-            return False
-
-    # 隧道端口已通 → 认为 LLM 可达（生成时 module1 会再真实调用验证）
-    if _local_llm_alive():
-        return
-
-    # 否则尝试部署（deploy_llm 内部会动态取当前实例池选中实例的 SSH 信息）
-    print("[pipeline] LLM 未就绪，尝试自动部署编剧 LLM ...")
-    import deploy_llm
-    try:
-        deploy_llm.main()
-        print("[pipeline] LLM 部署完成")
-    except Exception as e:
-        print(f"[pipeline] LLM 部署失败（继续尝试，编剧时若失败会报错）: {e}")
+# 单进程运行。启动选择串行，关机与登记新任务互斥。
+_selection = threading.Lock()
+_writer = threading.Lock()
+_jobs_lock = threading.RLock()
+_jobs = {}
+_active_instance_uuid = None
+_owned = False
+_pending = False
+_closing = False
 
 
-# ============ 看门狗（自动关机）============
+def _remember_start(uid, confirmed):
+    global _active_instance_uuid, _owned, _pending, _closing
+    _active_instance_uuid, _owned, _pending, _closing = uid, confirmed, not confirmed, False
+
+
+def _select(allow_start=True):
+    global _active_instance_uuid, _owned, _pending, _closing
+    with _selection:
+        client = ac.AutoDLClient()
+        uid = _active_instance_uuid
+        if uid:
+            status = client.get_status(uid)
+            if status not in ("stopped", "shutdown"):
+                if _closing:
+                    raise RuntimeError("上次关机尚未确认，请稍后刷新")
+                if _pending and status != "running":
+                    raise RuntimeError("上次开机结果待确认，请检查控制台")
+                url = client.wait_ready(uid, timeout=600)
+                _pending = False
+                return {"uuid": uid, "comfyui_url": url, "started_here": _owned}
+            if _pending or _protected(uid):
+                raise RuntimeError("上次开机或任务未确认，暂停自动开机，请检查控制台")
+            _active_instance_uuid, _owned, _closing = None, False, False
+        result = client.pick_available_instance(allow_start=allow_start, on_start=_remember_start)
+        _active_instance_uuid = result["uuid"]
+        _owned = result["started_here"]
+        return result
+
+
+def _protected(uid):
+    with _jobs_lock:
+        return any(j.get("instance_uuid") == uid and not j.get("released")
+                   and j["status"] in ("paused", "unknown")
+                   for j in _jobs.values())
+
+
 class Watchdog:
     """心跳看门狗：前端定期报到，超时未报到则自动关机。
 
@@ -90,14 +99,14 @@ class Watchdog:
     def __init__(self):
         self._last_beat = 0.0
         self._enabled = True      # 是否启用自动关机
-        self._shutting_down = False
+        self._active_jobs = 0
         self._thread = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def beat(self):
         """记录一次心跳（前端调用）。"""
         with self._lock:
-            self._last_beat = time.time()
+            self._last_beat = time.monotonic()
 
     def start(self):
         """启动后台检查线程。"""
@@ -110,116 +119,98 @@ class Watchdog:
         with self._lock:
             self._enabled = enabled
 
+    def job_started(self):
+        """保持实例在后台生成任务期间不被空闲看门狗关机。"""
+        with self._lock:
+            self._active_jobs += 1
+            self._last_beat = time.monotonic()
+
+    def job_finished(self):
+        with self._lock:
+            self._active_jobs = max(0, self._active_jobs - 1)
+            self._last_beat = time.monotonic()
+
     def idle_seconds(self) -> float:
         """距上次心跳已过去多少秒。"""
         if self._last_beat == 0:
             return 0.0
-        return time.time() - self._last_beat
+        return time.monotonic() - self._last_beat
+
+    def shutdown(self, expected=None, *, automatic=False, acknowledge=False):
+        global _active_instance_uuid, _owned, _pending, _closing
+        with self._lock:
+            uid = _active_instance_uuid
+            if automatic and (not self._enabled or not _owned or self._active_jobs
+                              or self.idle_seconds() <= self.TIMEOUT or _protected(uid)):
+                return
+            if self._active_jobs:
+                raise ValueError("工作台有任务正在处理，暂不关机")
+            if not uid or (not automatic and uid != expected):
+                raise ValueError("工作台实例已变化，请刷新确认目标")
+            if _protected(uid) and not acknowledge:
+                raise ValueError("存在待取回或提交结果未知的任务，请先核对")
+            client = ac.AutoDLClient()
+            state = client.get_status(uid)
+            if state in ("shutdown", "stopped"):
+                _active_instance_uuid, _owned, _pending, _closing = None, False, False, False
+                return {"status": "stopped", "instance_uuid": uid}
+            if state != "running" or _closing:
+                raise ValueError("实例状态变化中，请稍后刷新并确认")
+            if not m3.ComfyUIClient(client.get_comfyui_url(uid)).queue_idle():
+                raise ValueError("远端队列有任务或状态不明，暂不关机")
+            client.power_off(uid)
+            if acknowledge:
+                with _jobs_lock:
+                    for jid, job in _jobs.items():
+                        if job.get("instance_uuid") == uid and job["status"] in ("paused", "unknown"):
+                            _save(jid, released=True)
+            _closing = True
+            _owned = False
+            return {"status": "shutting_down", "instance_uuid": uid}
 
     def _loop(self):
         while True:
             time.sleep(self.CHECK_INTERVAL)
             try:
-                with self._lock:
-                    if not self._enabled:
-                        continue
-                    if self._last_beat == 0:
-                        # 服务刚启动还没心跳，不关机
-                        continue
-                    idle = time.time() - self._last_beat
-                if idle > self.TIMEOUT and not self._shutting_down:
-                    self._shutting_down = True
-                    print(f"[watchdog] 心跳超时（{idle:.0f}s），自动关机...")
-                    try:
-                        client = ac.AutoDLClient()
-                        # 关掉实例池里所有 running 的实例（主备都关，避免漏关扣费）
-                        for inst in client.get_pool():
-                            uuid_ = inst.get("uuid")
-                            if not uuid_:
-                                continue
-                            try:
-                                st = client.get_status(uuid_)
-                                if st in ("running", "starting", "shutting_down"):
-                                    client.power_off(uuid_)
-                            except Exception as e:
-                                print(f"[watchdog] 关机 {uuid_} 失败: {e}")
-                        print("[watchdog] 自动关机成功")
-                    except Exception as e:
-                        print(f"[watchdog] 自动关机失败: {e}")
-                    finally:
-                        self._shutting_down = False
-            except Exception as e:
-                print(f"[watchdog] 检查异常: {e}")
+                self.shutdown(automatic=True)
+            except Exception as exc:
+                print(f"[watchdog] 暂未关机，{type(exc).__name__}")
 
 
 watchdog = Watchdog()
 
 
-# ============ 请求模型 ============
-class RefImageItem(BaseModel):
-    """一个参考图槽位：{ kind: "char"|"env", image: 服务器文件名 }。"""
-    kind: str = "char"          # char=角色, env=环境
-    image: str = ""             # 已上传到服务器/本地的文件名
+class VideoRequest(BaseModel):
+    request_id: str = Field(default="", pattern="^[a-f0-9]{32}$|^$")
+    ref_images: list[dict] = Field(default_factory=list, max_length=config.REF_IMAGE_MAX)
+    ref_audios: list = Field(default_factory=list)
+    aspect_ratio: Literal["9:16", "16:9", "1:1"] = "9:16"
 
 
-class AudioRefItem(BaseModel):
-    """一个参考音频：{ file: 文件名, usage: "voice"|"original"|"music" }。"""
-    file: str = ""
-    usage: str = "voice"        # voice=音色, original=原声, music=音乐（实验性）
+class GenerateRequest(VideoRequest):
+    theme: str = ""
+    themes: list[str] = Field(default_factory=list)
+    script: str = ""
+    duration_sec: int | None = Field(default=None, ge=1, le=config.TOTAL_DURATION_MAX)
 
 
-class GenerateRequest(BaseModel):
-    theme: str = ""             # 创作主题
-    themes: list = []           # 批量（向后兼容，一行一个）
-    ref_images: list = []       # 参考图槽位列表 [RefImageItem]（新前端）
-    ref_audios: list = []       # 参考音频 [AudioRefItem]（实验性）
-    script: str = ""            # 已审阅确认的剧本（两段式：确认后再提交，跳过编剧）
+class StoryGenerateRequest(VideoRequest):
+    outline: str = ""
+    segments: list[dict]
 
 
-class OptimizeRequest(BaseModel):
-    theme: str = ""             # 创作主题
-    ref_image_count: int = 0    # 参考图数量（用于 <Picture N> 绑定提示）
+class ReferenceHints(BaseModel):
+    ref_image_count: int = Field(default=0, ge=0, le=config.REF_IMAGE_MAX)
+    kinds: list[Literal["char", "env"]] = Field(default_factory=list, max_length=config.REF_IMAGE_MAX)
 
 
-class StoryOptimizeRequest(BaseModel):
-    outline: str = ""           # 故事大纲
-    ref_image_count: int = 0    # 参考图数量
+class OptimizeRequest(ReferenceHints):
+    theme: str
+    duration_sec: int | None = Field(default=None, ge=15, le=24)
 
 
-class StorySegment(BaseModel):
-    """故事模式里的一段（LLM 拆段后，前端可修改 summary/prompt 再提交）。"""
-    id: int = 0
-    duration_sec: int = 6
-    summary: str = ""
-    prompt: str = ""
-
-
-class StoryGenerateRequest(BaseModel):
-    outline: str = ""                       # 故事大纲
-    segments: list = []                     # 已审阅（可修改）的分段列表 [StorySegment]
-    ref_images: list = []                   # 参考图槽位 [RefImageItem]
-    ref_audios: list = []                   # 参考音频 [AudioRefItem]（实验性）
-
-
-class _SubJob:
-    """批量任务里的单个子任务状态。"""
-    __slots__ = ("index", "theme", "status", "message", "output_path")
-    def __init__(self, index, theme):
-        self.index = index
-        self.theme = theme
-        self.status = "queued"
-        self.message = "已排队"
-        self.output_path = None
-    def to_dict(self):
-        return {
-            "index": self.index, "theme": self.theme, "status": self.status,
-            "message": self.message, "output_path": self.output_path,
-        }
-
-
-# ============ 状态存储（简单内存态，单用户足够）============
-_jobs = {}          # job_id -> {status, theme, script, message, output_path, ...}
-_jobs_lock = threading.Lock()
+class StoryOptimizeRequest(ReferenceHints):
+    outline: str
 
 
 def _get_autodl_client():
@@ -235,13 +226,14 @@ def _instance_status(client, uuid_):
     try:
         return client.get_status(uuid_)
     except Exception as e:
-        return f"error: {e}"
+        return "unknown"
 
 
 # ============ 生命周期 ============
 @app.on_event("startup")
 async def startup():
     config.ensure_dirs()
+    _restore_jobs()
     watchdog.start()
     print("[server] 已启动，看门狗已就绪")
 
@@ -249,100 +241,53 @@ async def startup():
 # ============ 实例控制接口 ============
 @app.get("/api/instance/status")
 def instance_status():
-    """查实例池状态：返回各实例状态 + 当前是否有可用实例 + 服务地址。"""
-    try:
-        client = _get_autodl_client()
-        # 收集实例池里每个实例的状态
-        pool_status = []
-        any_running = False
-        running_url = None
-        running_uuid = None
-
-        for inst in client.get_pool():
-            uuid_ = inst.get("uuid")
-            if not uuid_:
-                continue
-            st = _instance_status(client, uuid_)
-            item = {
-                "uuid": uuid_,
-                "gpu_spec": inst.get("gpu_spec", ""),
-                "region": inst.get("region", ""),
-                "priority": inst.get("priority", 0),
-                "status": st,
-            }
-            if st == "running":
-                any_running = True
-                running_uuid = running_uuid or uuid_
-                if running_url is None:
-                    try:
-                        running_url = client.get_comfyui_url(uuid_)
-                    except Exception:
-                        running_url = None
-            pool_status.append(item)
-
-        return {
-            "status": "running" if any_running else "stopped",
-            "any_running": any_running,
-            "comfyui_url": running_url,
-            "instance_uuid": running_uuid,
-            "pool": pool_status,
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"查状态失败: {e}")
+    client = _get_autodl_client()
+    pool = [{"uuid": p["uuid"], "status": _instance_status(client, p["uuid"]),
+             "priority": p.get("priority", 0), "region": p.get("region", ""),
+             "gpu_spec": p.get("gpu_spec", "")} for p in client.get_pool()]
+    global _owned, _closing
+    uid = _active_instance_uuid
+    state = next((p["status"] for p in pool if p["uuid"] == uid), "unknown" if uid else "stopped")
+    if uid and state in ("stopped", "shutdown"):
+        with watchdog._lock:
+            if not watchdog._active_jobs and uid == _active_instance_uuid:
+                _owned = _closing = False
+    if _closing and state == "running":
+        state = "shutting_down"
+    return {"pool": pool, "status": state, "any_running": any(p["status"] == "running" for p in pool),
+            "instance_uuid": uid, "owned": _owned, "pending": _pending,
+            "busy": bool(watchdog._active_jobs), "protected": bool(uid and _protected(uid))}
 
 
 @app.post("/api/instance/power_on")
-def instance_power_on():
-    """开机：走实例池（主备切换 + 降级），返回最终选中的实例和最新 ComfyUI 地址。"""
-    watchdog.beat()  # 用户主动操作，刷新心跳
+def instance_power_on(checked_stopped: str = ""):
+    global _pending
+    watchdog.job_started()
     try:
-        client = _get_autodl_client()
-        # 实例池：按优先级逐个尝试，谁有货就开谁
-        result = client.pick_available_instance(timeout=600)
-        config.COMFYUI_BASE_URL = result["comfyui_url"]
-        return {
-            "status": "running",
-            "comfyui_url": result["comfyui_url"],
-            "instance_uuid": result["uuid"],
-            "gpu_spec": result["gpu_spec"],
-            "region": result["region"],
-            "degraded": result["degraded"],
-        }
-    except HTTPException:
-        raise
+        if checked_stopped:
+            with _selection:
+                if (checked_stopped != _active_instance_uuid or not _pending or
+                        ac.AutoDLClient().get_status(checked_stopped) not in ("shutdown", "stopped")):
+                    raise RuntimeError("实例状态已变化，请再次核对")
+                _pending = False
+        result = _select()
+        return {**result, "status": "running", "instance_uuid": result["uuid"]}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"开机失败: {e}")
+        raise HTTPException(502, _error(e)) from e
+    finally:
+        watchdog.job_finished()
 
 
 @app.post("/api/instance/power_off")
-def instance_power_off():
-    """关机：关掉实例池里所有 running 的实例（避免漏关扣费）。"""
-    watchdog.beat()
+def instance_power_off(instance_uuid: str, acknowledge: bool = False):
     try:
-        client = _get_autodl_client()
-        off_count = 0
-        errors = []
-        for inst in client.get_pool():
-            uuid_ = inst.get("uuid")
-            if not uuid_:
-                continue
-            try:
-                st = client.get_status(uuid_)
-                if st in ("running", "starting", "shutting_down"):
-                    client.power_off(uuid_)
-                    off_count += 1
-            except Exception as e:
-                errors.append(f"{uuid_}: {e}")
-        return {"status": "stopped", "off_count": off_count, "errors": errors}
-    except HTTPException:
-        raise
+        return watchdog.shutdown(instance_uuid, acknowledge=acknowledge)
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"关机失败: {e}")
+        raise HTTPException(502, "未确认关机，请检查控制台和远端队列") from e
 
 
-# ============ 心跳接口（看门狗）============
 @app.post("/api/heartbeat")
 def heartbeat():
     """前端定时调用，维持"用户在线"状态，防止看门狗误关机。"""
@@ -410,7 +355,7 @@ def upload_character_image(folder: str, file: UploadFile = File(...)):
         ext = os.path.splitext(file.filename or "")[1].lower()
         if ext not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
             raise ValueError("仅支持 png/jpg/jpeg/webp/bmp 图片")
-        safe_name = f"{int(time.time()*1000)}_{file.filename}"
+        safe_name = f"{uuid.uuid4().hex}{ext}"
         dest = os.path.join(full, safe_name)
         with open(dest, "wb") as f:
             shutil.copyfileobj(file.file, f)
@@ -453,11 +398,15 @@ async def upload_ref(file: UploadFile = File(...), kind: str = Form("char")):
     try:
         ext = os.path.splitext(file.filename or "")[1].lower()
         prefix = {"char": "char", "env": "env", "audio": "audio"}.get(kind, "ref")
-        safe_name = f"{prefix}_{int(time.time()*1000)}_{file.filename}"
+        if ext not in (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".mp3", ".wav", ".flac", ".m4a"):
+            raise HTTPException(400, "不支持该文件格式")
+        safe_name = f"{prefix}_{uuid.uuid4().hex}{ext}"
         dest = os.path.join(config.UPLOAD_DIR, safe_name)
         with open(dest, "wb") as f:
             shutil.copyfileobj(file.file, f)
         return {"filename": safe_name, "kind": kind}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"上传失败: {e}")
 
@@ -472,326 +421,255 @@ def get_upload(filename: str):
 
 
 # ============ LLM 优化接口（两段式第一步）============
+def _error(exc):
+    if isinstance(exc, (RuntimeError, ValueError, TimeoutError, FileNotFoundError)):
+        return str(exc)[:320]
+    return f"连接或处理失败（{type(exc).__name__}），请检查目标实例及对应服务"
+
+
+def _write_script(req, story=False):
+    text = (req.outline if story else req.theme).strip()
+    if not text or (req.kinds and len(req.kinds) != req.ref_image_count):
+        raise HTTPException(400, "请检查主题及参考图数量")
+    watchdog.job_started()
+    try:
+        with _writer:
+            uid = None if config.LLM_BASE_URL else _select(allow_start=False)["uuid"]
+            kwargs = dict(kinds=req.kinds, ref_image_count=req.ref_image_count, instance_uuid=uid)
+            if story:
+                return m1.generate_story_segments(text, **kwargs)
+            script = m1.generate_script(text, duration=req.duration_sec, **kwargs)
+            return {**m1.parse_script_to_segments(script), "saved_path": m1.save_script(script)}
+    except Exception as e:
+        raise HTTPException(502, f"编剧失败，{_error(e)}。单段可用原文直接生成。") from e
+    finally:
+        watchdog.job_finished()
+
+
 @app.post("/api/optimize")
 def optimize(req: OptimizeRequest):
-    """让编剧 LLM 生成优化后的 Zealman 剧本，返回供前端审阅（不提交生成）。"""
-    theme = req.theme.strip()
-    if not theme:
-        raise HTTPException(status_code=400, detail="主题不能为空")
-    watchdog.beat()
-    try:
-        script = m1.generate_script(theme, ref_image_count=req.ref_image_count)
-        meta = m1.parse_script_to_segments(script)
-        # 存档
-        save_path = m1.save_script(script)
-        return {
-            "script": script,
-            "duration_sec": meta["duration_sec"],
-            "subject_count": meta["subject_count"],
-            "shot_count": meta["shot_count"],
-            "saved_path": save_path,
-        }
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"LLM 优化失败: {e}")
+    return _write_script(req)
 
 
-# ============ 故事模式：大纲 → 拆段（审阅）============
 @app.post("/api/story/optimize")
 def story_optimize(req: StoryOptimizeRequest):
-    """故事模式第一步：让编剧 LLM 根据大纲拆分成 N 段，返回供前端审阅。
-
-    返回 segments（每段含 summary + 完整 prompt），前端展示后用户可逐段修改，
-    确认后调 /api/story/generate 带 segments 提交。
-    """
-    outline = req.outline.strip()
-    if not outline:
-        raise HTTPException(status_code=400, detail="故事大纲不能为空")
-    watchdog.beat()
-    try:
-        data = m1.generate_story_segments(outline, ref_image_count=req.ref_image_count)
-        return {
-            "story_title": data["story_title"],
-            "total_segments": data["total_segments"],
-            "segments": data["segments"],
-        }
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"故事拆段失败: {e}")
+    return _write_script(req, story=True)
 
 
-# ============ 故事模式：分段生成 + 拼接 ============
-@app.post("/api/story/generate")
-def story_generate(req: StoryGenerateRequest):
-    """故事模式第二步：按 segments 逐个生成视频，再 FFmpeg 拼接成完整成片。
-
-    每个 segment 用其 prompt 独立生成一段视频（可单独重试），
-    最后用 module4.concat_shots 拼接，同时保留每段独立视频供下载。
-    """
-    outline = req.outline.strip()
-    segments = req.segments or []
-    if not outline and not segments:
-        raise HTTPException(status_code=400, detail="故事大纲和分段不能都为空")
-    if not segments:
-        raise HTTPException(status_code=400, detail="没有可生成的分段，请先做故事拆段")
-
-    watchdog.beat()
-
-    job_id = uuid.uuid4().hex[:12]
-    with _jobs_lock:
-        _jobs[job_id] = {
-            "status": "queued",
-            "mode": "story",
-            "outline": outline,
-            "segments": [s.dict() if hasattr(s, "dict") else s for s in segments],
-            "total": len(segments),
-            "ref_images": [r.dict() if hasattr(r, "dict") else r for r in req.ref_images],
-            "ref_audios": [a.dict() if hasattr(a, "dict") else a for a in req.ref_audios],
-            "message": f"已排队（{len(segments)} 段）",
-            "output_path": None,
-            "segment_paths": [],       # 每段独立视频路径
-            "started_at": time.time(),
-        }
-
-    t = threading.Thread(target=_run_story_pipeline, args=(job_id, outline, segments, req), daemon=True)
-    t.start()
-
-    return {"job_id": job_id, "status": "queued", "total": len(segments)}
-
-
-def _run_story_pipeline(job_id: str, outline: str, segments: list, req: StoryGenerateRequest):
-    """故事流水线：开机一次 → 上传参考图 → 逐段生成 → FFmpeg 拼接 → 保留分段。"""
-    def _update(**kw):
-        with _jobs_lock:
-            _jobs[job_id].update(kw)
-
-    try:
-        # 1. 开机（实例池：主备切换 + 降级）
-        _update(status="booting", message="正在开机/确认实例状态（实例池自动选择）...")
-        client_ac = ac.AutoDLClient()
-        result = client_ac.pick_available_instance(timeout=600)
-        url = result["comfyui_url"]
-        if result.get("degraded"):
-            _update(message=f"⚠️ 主力实例无货，已降级到备卡（{result.get('region','')}），实例就绪：{url}")
+def _reference_paths(req):
+    if req.ref_audios:
+        raise ValueError("参考音频暂未接入，请移除后提交")
+    if sum(r.get("kind") == "env" for r in req.ref_images) > config.ENV_IMAGE_MAX:
+        raise ValueError("环境图最多两张")
+    paths = []
+    for ref in req.ref_images:
+        image, folder = ref.get("image"), ref.get("folder") or ""
+        if (not isinstance(image, str) or not isinstance(folder, str)
+                or ref.get("kind", "char") not in ("char", "env")
+                or any(Path(n).name != n or n in (".", "..") for n in (image, folder))
+                or Path(image).suffix.lower() not in (".png", ".jpeg", ".jpg", ".webp", ".bmp")):
+            raise ValueError("参考图名称或类型无效")
+        roots = [config.CHARACTER_LIB_DIR] if folder else [config.UPLOAD_DIR, config.REFS_DIR]
+        for root in roots:
+            path = (Path(root) / folder / image).resolve()
+            if path.is_relative_to(Path(root).resolve()) and path.is_file():
+                paths.append(str(path))
+                break
         else:
-            _update(message=f"实例就绪：{url}")
-        config.COMFYUI_BASE_URL = url
+            raise ValueError(f"找不到参考图 {image}，请重新选择")
+    return paths
 
-        # 2. 预热 + 上传参考图
-        wf_template = m3.load_workflow_template()
-        client_ci = m3.ComfyUIClient(base_url=url)
-        _ensure_llm_ready()   # 确保编剧 LLM 就绪（实例池切换时可能需部署）
-        _update(status="uploading", message="正在上传参考图...")
-        ref_items = [r if isinstance(r, dict) else r.dict() for r in req.ref_images]
-        uploaded_images = []
-        for ref in ref_items:
-            local = _resolve_ref_image_path(ref)
-            uploaded_images.append(m3.upload_image_to_server(client_ci, local) if local else "")
 
-        # 3. 逐段生成
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        seg_paths = []
-        total = len(segments)
-        for seg in segments:
-            seg_id = getattr(seg, "id", 0) if hasattr(seg, "id") else seg.get("id", 0)
-            duration = getattr(seg, "duration_sec", 6) if hasattr(seg, "duration_sec") else seg.get("duration_sec", 6)
-            prompt = getattr(seg, "prompt", "") if hasattr(seg, "prompt") else seg.get("prompt", "")
-            idx = len(seg_paths) + 1
+def _checkpoint(job_id):
+    return Path(config.LOGS_DIR) / f"job_{job_id}.json"
 
-            _update(status="generating",
-                    message=f"生成第 {idx}/{total} 段（约 {duration} 秒）...")
 
-            item = m2.build_item(prompt, int(duration), ref_images=uploaded_images)
-            wf = m3.inject_prompt(wf_template, item)
-            wf = m3.inject_ref_images(wf, item)
-            save_path = f"{config.OUTPUTS_DIR}/story_{job_id}_seg{idx:02d}.mp4"
-            client_ci.generate_one(wf, save_path)
-            seg_paths.append(save_path)
-            print(f"[story] job {job_id} 第 {idx}/{total} 段完成 -> {save_path}")
-
-        # 4. 拼接成完整成片（module4）
-        _update(status="compositing", message="正在拼接成完整成片...")
-        final_path = None
-        if len(seg_paths) > 1:
-            final_path = module4.concat_shots(seg_paths)
-        elif len(seg_paths) == 1:
-            final_path = seg_paths[0]   # 只有一段时无需拼接
-
-        _update(status="done", message=f"故事完成（{total} 段已拼接）",
-                output_path=final_path, segment_paths=seg_paths)
-        print(f"[story] job {job_id} 完成 -> {final_path}")
-
-    except Exception as e:
-        traceback.print_exc()
-        _update(status="failed", message=f"失败: {e}")
-@app.post("/api/generate")
-def generate(req: GenerateRequest):
-    """提交生成任务（两段式：前端先 /api/optimize 审阅，确认后带 script 提交）。
-
-    支持：
-    - 单主题（theme）或批量（themes，向后兼容）
-    - 新前端：ref_images 参考图槽位 + ref_audios 参考音频 + script 已审阅剧本
-    """
-    # 归一化主题列表：优先 themes，否则用 theme（向后兼容）
-    themes = [t.strip() for t in req.themes if t and t.strip()] if req.themes else []
-    if req.theme and req.theme.strip():
-        themes = [req.theme.strip()]
-    if not themes:
-        raise HTTPException(status_code=400, detail="主题不能为空")
-
-    watchdog.beat()
-
-    job_id = uuid.uuid4().hex[:12]
-    subs = [_SubJob(i, t) for i, t in enumerate(themes)]
+def _save(job_id, **changes):
+    # 同一目录原子替换。只在本机保存用于恢复的请求和执行进度。
     with _jobs_lock:
-        _jobs[job_id] = {
-            "status": "queued",
-            "theme": themes[0],
-            "themes": themes,
-            "subs": subs,
-            "total": len(themes),
-            "script": req.script or None,
-            "ref_images": [r.dict() if hasattr(r, "dict") else r for r in req.ref_images],
-            "ref_audios": [a.dict() if hasattr(a, "dict") else a for a in req.ref_audios],
-            "message": f"已排队（共 {len(themes)} 个主题）",
-            "output_path": None,
-            "started_at": time.time(),
-        }
+        job = _jobs[job_id]
+        job.update(changes)
+        path = _checkpoint(job_id)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf8")
+        tmp.replace(path)
 
-    # 后台线程跑流水线
-    t = threading.Thread(target=_run_pipeline, args=(job_id, themes, subs, req), daemon=True)
-    t.start()
 
+def _restore_jobs():
+    for path in Path(config.LOGS_DIR).glob("job_*.json"):
+        job_id = path.stem[4:]
+        try:
+            job = json.loads(path.read_text(encoding="utf8"))
+            if job["status"] not in ("failed", "done", "paused", "unknown"):
+                if job.get("prompt_id") or len(job["segment_paths"]) == job["total"]:
+                    job.update(status="paused", message="服务已重启，可继续取回原任务")
+                elif job.get("submitting"):
+                    job.update(status="unknown", message="提交结果未确认，请核对原实例队列和历史")
+                else:
+                    job.update(status="failed", message="本地服务曾中断，请核对已完成分段及计费状态")
+            _jobs[job_id] = job
+        except (OSError, ValueError, KeyError, TypeError):
+            print(f"[恢复] 记录无法读取，请核对 {path.name}")
+
+
+def _launch(job_id):
+    watchdog.job_started()
+    try:
+        threading.Thread(target=_worker, args=(job_id,), daemon=True).start()
+    except Exception:
+        watchdog.job_finished()
+        _save(job_id, status="paused" if _jobs[job_id].get("prompt_id") else "failed",
+              message="后台线程启动失败")
+        raise
+
+
+def _enqueue(req, story):
+    job_id = req.request_id or uuid.uuid4().hex
+    body = req.model_dump()
+    with watchdog._lock, _jobs_lock:
+        if job_id in _jobs:
+            job = _jobs[job_id]
+            if job["request"] != body:
+                raise HTTPException(409, "请求编号已用于其他内容")
+            return {"job_id": job_id, "status": job["status"], "total": job["total"]}
+        try:
+            _reference_paths(req)
+            m3.media_inputs(m3.load_workflow_template())
+            if story:
+                m1.validate_segments(req.segments)
+                module4._ffmpeg_path()
+                themes = [s.get("summary", "") for s in req.segments]
+            else:
+                themes = [req.theme] if req.theme.strip() else [t for t in req.themes if t.strip()]
+                if not themes:
+                    raise ValueError("主题不能为空")
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(400, str(e)) from e
+        _jobs[job_id] = {}
+        _save(job_id, status="queued", request=body, mode="story" if story else "single",
+              total=len(themes), themes=themes, started_at=time.time(), message="已排队",
+              subs=[dict(index=i, theme=t, status="queued", output_path=None)
+                    for i, t in enumerate(themes)], segment_paths=[], prompt_ids=[],
+              prompt_id=None, output_path=None)
+        _launch(job_id)
     return {"job_id": job_id, "status": "queued", "total": len(themes)}
 
 
-def _resolve_ref_image_path(ref: dict) -> str:
-    """解析一个参考图槽位到本地绝对路径。
-
-    支持三种来源：
-    - uploads/ 目录（前端通过 /api/upload 上传的）
-    - 角色仓库（从角色仓库添加的图，存 character_lib）
-    - refs/ 目录（老的定妆图）
-    """
-    image = (ref.get("image") or "").strip()
-    if not image:
-        return None
-    # 若带 folder 字段，说明来自角色仓库
-    folder = ref.get("folder")
-    if folder:
-        path = os.path.join(config.CHARACTER_LIB_DIR, folder, image)
-        if os.path.exists(path):
-            return path
-    # uploads 目录
-    up = os.path.join(config.UPLOAD_DIR, image)
-    if os.path.exists(up):
-        return up
-    # refs 目录
-    rf = os.path.join(config.REFS_DIR, image)
-    if os.path.exists(rf):
-        return rf
-    return None
+@app.post("/api/story/generate")
+def story_generate(req: StoryGenerateRequest):
+    return _enqueue(req, True)
 
 
-def _run_pipeline(job_id: str, themes: list, subs: list, req: GenerateRequest):
-    """完整流水线：开机一次 → 逐个主题（编剧/复用剧本→上传参考图→生成→下载）。"""
-    def _update(**kw):
-        with _jobs_lock:
-            _jobs[job_id].update(kw)
+@app.post("/api/generate")
+def generate(req: GenerateRequest):
+    return _enqueue(req, False)
 
-    def _sub_update(sub, **kw):
-        with _jobs_lock:
-            for k, v in kw.items():
-                setattr(sub, k, v)
-            _jobs[job_id]["subs"] = list(subs)
 
-    url = None
+@app.post("/api/generate/{job_id}/resume")
+def resume(job_id: str):
+    with watchdog._lock, _jobs_lock:
+        if job_id not in _jobs or _jobs[job_id]["status"] != "paused":
+            raise HTTPException(409, "任务不可恢复或已在处理中")
+        _save(job_id, status="queued", released=False, message="正在恢复原任务")
+        _launch(job_id)
+    return {"job_id": job_id}
+
+
+@app.post("/api/generate/{job_id}/release")
+def release(job_id: str):
+    """确认已在远端核对后，解除这一任务的关机保护。保留历史记录。"""
+    with watchdog._lock, _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job or job["status"] not in ("paused", "unknown"):
+            raise HTTPException(409, "仅可解除已暂停或未确认的任务")
+        _save(job_id, released=True)
+        watchdog.beat()
+    return {"job_id": job_id, "released": True}
+
+
+def _worker(job_id):
+    job = _jobs[job_id]
     try:
-        # 1. 确保实例开机（实例池：主备切换 + 降级）
-        _update(status="booting", message="正在开机/确认实例状态（实例池自动选择）...")
-        client_ac = ac.AutoDLClient()
-        result = client_ac.pick_available_instance(timeout=600)
-        url = result["comfyui_url"]
-        if result.get("degraded"):
-            _update(message=f"⚠️ 主力实例无货，已降级到备卡（{result.get('region','')}），实例就绪：{url}")
-        else:
-            _update(message=f"实例就绪：{url}")
-        config.COMFYUI_BASE_URL = url
-
-        # 2. 预热：加载 workflow 模板 + 建立 ComfyUI 客户端（复用）
-        wf_template = m3.load_workflow_template()
-        client_ci = m3.ComfyUIClient(base_url=url)
-
-        # 2.5 确保编剧 LLM 就绪（实例池切到新实例时可能需要部署）
-        _ensure_llm_ready()
-
-        # 预先把所有参考图上传到 ComfyUI 服务器（一次性，所有子任务共享）
-        _update(status="uploading", message="正在上传参考图...")
-        ref_items = [r if isinstance(r, dict) else r.dict() for r in req.ref_images]
-        uploaded_images = []   # 服务器端文件名列表（按顺序对应 ref_image_0..8）
-        for ref in ref_items:
-            local = _resolve_ref_image_path(ref)
-            if local:
-                server_name = m3.upload_image_to_server(client_ci, local)
-                uploaded_images.append(server_name)
-            else:
-                uploaded_images.append("")
-
-        # 3. 逐个主题生成
-        for sub in subs:
-            theme = sub.theme
-
-            # 两段式：若前端已审阅确认并传了 script，则复用；否则现场编剧
-            if req.script and req.script.strip():
-                script = req.script
-                meta = m1.parse_script_to_segments(script)
-                _sub_update(sub, status="writing", message="使用已确认的剧本")
-            else:
-                _update(status="writing", message=f"({sub.index+1}/{len(subs)}) 构思剧本：{theme}")
-                _sub_update(sub, status="writing", message="构思剧本...")
-                script = m1.generate_script(theme, ref_image_count=len(uploaded_images))
-                meta = m1.parse_script_to_segments(script)
-                _sub_update(sub, status="uploading",
-                            message=f"剧本完成（{meta['shot_count']} 镜头，约 {meta['duration_sec']} 秒）")
-
-            item = m2.build_item(script, meta["duration_sec"], ref_images=uploaded_images)
-
-            # 提交生成 + 轮询 + 下载
-            _sub_update(sub, status="generating", message="GPU 生成视频中（约数分钟）...")
-            wf = m3.inject_prompt(wf_template, item)
-            wf = m3.inject_ref_images(wf, item)
-            ts = time.strftime("%Y%m%d_%H%M%S")
-            save_path = f"{config.OUTPUTS_DIR}/成片_{sub.index+1}_{ts}.mp4"
-            client_ci.generate_one(wf, save_path)
-
-            _sub_update(sub, status="done", message="完成", output_path=save_path)
-            print(f"[pipeline] job {job_id} 子任务 {sub.index+1} 完成 -> {save_path}")
-
-        # 4. 全部完成
-        _update(status="done", message=f"全部完成（{len(subs)} 条）",
-                output_path=subs[-1].output_path)
-        print(f"[pipeline] job {job_id} 全部完成")
-
+        _pipeline(job_id, job)
     except Exception as e:
-        traceback.print_exc()
-        _update(status="failed", message=f"失败: {e}")
+        if isinstance(e, m3.SubmissionUnknown) or (job.get("submitting") and not isinstance(e, m3.GenerationFailed)):
+            status = "unknown"
+        elif not isinstance(e, m3.GenerationFailed) and (
+                job.get("prompt_id") or len(job["segment_paths"]) == job["total"]):
+            status = "paused"
+        else:
+            status = "failed"
+        _save(job_id, status=status, message=_error(e),
+              released=(len(job["segment_paths"]) == job["total"]))
+    finally:
+        watchdog.job_finished()
+
+
+def _pipeline(job_id, job):
+    story = job["mode"] == "story"
+    req = (StoryGenerateRequest if story else GenerateRequest)(**job["request"])
+    total, paths = job["total"], list(job["segment_paths"])
+    uid = job.get("instance_uuid")
+    if len(paths) < total:
+        _save(job_id, status="booting", message="正在确认实例状态")
+        if uid:
+            # 恢复只能连接原实例，不重新开机，也不重新选择其他卡。
+            cloud = ac.AutoDLClient()
+            if cloud.get_status(uid) != "running":
+                raise RuntimeError("原实例未运行，未自动开机，请核对控制台")
+            url = cloud.probe(uid)
+        else:
+            result = _select()
+            uid, url = result["uuid"], result["comfyui_url"]
+            _save(job_id, instance_uuid=uid)
+        client = m3.ComfyUIClient(url)
+
+    for i in range(len(paths), total):
+        pid = job.get("prompt_id")
+        path = str(Path(config.OUTPUTS_DIR) / f"{job_id}_seg{i+1:02d}.mp4")
+        if not pid:
+            if "uploaded" not in job:
+                _save(job_id, status="uploading", message="正在核对画幅和参考图")
+                ratio = client.resolve_aspect(req.aspect_ratio)
+                images = [m3.upload_image_to_server(client, p) for p in _reference_paths(req)]
+                _save(job_id, uploaded=images, ratio=ratio)
+            if story:
+                seg = req.segments[i]
+                script, duration = seg["prompt"], seg["duration_sec"]
+            else:
+                script = req.script
+                if not script.strip():
+                    _save(job_id, status="writing", message="正在编剧")
+                    with _writer:
+                        script = m1.generate_script(job["themes"][i], len(job["uploaded"]),
+                            instance_uuid=uid, kinds=[r.get("kind", "char") for r in req.ref_images],
+                            duration=req.duration_sec)
+                duration = req.duration_sec or m1.parse_script_to_segments(script)["duration_sec"]
+            item = m2.build_item(script, duration, job["uploaded"])
+            workflow = m3.inject_prompt(m3.load_workflow_template(), dict(item, aspect_ratio=job["ratio"]))
+            _save(job_id, status="generating", submitting=True, message=f"正在提交第 {i+1}/{total} 段")
+            pid = client._post_prompt(workflow)
+            _save(job_id, prompt_id=pid, prompt_ids=job["prompt_ids"] + [pid], submitting=False)
+        _save(job_id, status="generating", message=f"正在取回第 {i+1}/{total} 段")
+        client.resume_one(pid, path)
+        paths.append(path)
+        subs = list(job["subs"])
+        subs[i] = dict(subs[i], status="done", message="完成", output_path=path)
+        _save(job_id, segment_paths=list(paths), subs=subs, prompt_id=None)
+    output = paths[-1]
+    if story:
+        _save(job_id, status="compositing", message="分段已保存，正在本地拼接")
+        output = module4.concat_shots(paths, str(Path(config.FINAL_DIR) / f"故事_{job_id}.mp4"))
+    _save(job_id, status="done", message="成片已保存", output_path=output)
 
 
 @app.get("/api/generate/{job_id}")
 def generate_status(job_id: str):
-    """查生成任务进度。批量时含 subs 子任务列表。"""
     with _jobs_lock:
         job = _jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    # 有任务活动也刷新心跳（前端轮询进度 = 用户还在）
-    watchdog.beat()
-    # 返回前把 subs（_SubJob 对象）序列化为 dict，避免 FastAPI 序列化失败
-    result = dict(job)
-    if "subs" in result:
-        result["subs"] = [s.to_dict() if hasattr(s, "to_dict") else s
-                          for s in result["subs"]]
-    return result
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        return {**job["request"], **{k: v for k, v in job.items() if k != "request"}}
 
 
 @app.get("/api/video/{job_id}")
@@ -806,7 +684,7 @@ def download_video(job_id: str, index: int = None):
     if index is not None:
         subs = job.get("subs") or []
         if 0 <= index < len(subs):
-            path = subs[index].output_path
+            path = subs[index]["output_path"]
     else:
         path = job.get("output_path")
 

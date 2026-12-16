@@ -12,6 +12,7 @@
 参考开源方案 autodl-cli（npm），本模块是它的 Python 等价实现的最小集。
 """
 
+import json
 import os
 import time
 import requests
@@ -27,6 +28,10 @@ except ImportError:
 # 从环境变量读 token（不硬编码，避免泄露）
 TOKEN = os.environ.get("TSSL_AUTODL_TOKEN", "")
 INSTANCE_UUID = os.environ.get("TSSL_AUTODL_INSTANCE_UUID", "")
+
+
+class NoStock(RuntimeError):
+    pass
 
 
 class AutoDLClient:
@@ -46,19 +51,17 @@ class AutoDLClient:
         if method == "GET":
             r = self.session.get(url, params=body, timeout=30)
         else:
-            r = self.session.post(url, json=body, timeout=30)
-        try:
-            data = r.json()
-        except Exception:
-            raise RuntimeError(f"AutoDL API 非 JSON 响应 ({r.status_code}): {r.text[:200]}")
+            r = self.session.post(url, json=body, timeout=30, allow_redirects=False)
+        data = r.json()
         if data.get("code") != "Success":
-            # 区分鉴权失败（token 无效）与其他错误，给出更友好的提示
-            if data.get("code") == "AuthorizeFailed":
-                raise RuntimeError(
-                    "AutoDL Token 无效或已过期。请在 www.autodl.com 控制台 → 账号 → 设置 → "
-                    "开发者Token 重新生成，并填入 .env 的 TSSL_AUTODL_TOKEN。"
-                )
-            raise RuntimeError(f"AutoDL API 错误 [{data.get('code')}]: {data.get('msg', data)}")
+            code = data.get("code")
+            if code == "AuthorizeFailed":
+                raise RuntimeError("AutoDL 鉴权失败，请检查 Token")
+            message = str(data.get("msg") or "")[:200]
+            if path.endswith("/power_on") and any(x in message.lower() for x in
+                    ("暂无库存", "库存不足", "暂无可用算力", "无可用算力", "算力不足", "暂无可用gpu", "out of stock")):
+                raise NoStock(message)
+            raise RuntimeError(f"AutoDL 请求失败 [{code}] {message}")
         return data.get("data")
 
     # ---------- 实例管理 ----------
@@ -90,72 +93,35 @@ class AutoDLClient:
         return self._call("POST", "/api/v1/adl_dev/dev/instance/pro/power_off",
                           {"instance_uuid": instance_uuid})
 
-    def wait_ready(self, instance_uuid, timeout=600, interval=8):
-        """轮询等待实例 running、拿到服务地址、且 ComfyUI 服务真正可访问。
+    def probe(self, instance_uuid):
+        """业务请求独立鉴权，绝不带 AutoDL 管理令牌。"""
+        url = self.get_comfyui_url(instance_uuid)
+        headers = {"Authorization": f"Bearer {config.COMFYUI_TOKEN}"} if config.COMFYUI_TOKEN else {}
+        r = requests.get(url + "/system_stats", headers=headers, timeout=10, allow_redirects=False)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict) or not isinstance(data.get("system"), dict):
+            raise ValueError("6006 未返回 ComfyUI 系统信息")
+        return url
 
-        返回完整 https 地址。注意：AutoDL 开机后 ComfyUI 服务（含模型加载）
-        可能需要 1-3 分钟才完全就绪，因此除了状态 running + 有地址外，
-        还会探测 /system_stats 确认服务已可响应。
-        """
-        import urllib3
-        urllib3.disable_warnings()
-        start = time.time()
-        while time.time() - start < timeout:
+    def wait_ready(self, instance_uuid, timeout=600, interval=8):
+        deadline = time.monotonic() + timeout
+        reason = "待启动"
+        while time.monotonic() < deadline:
             try:
-                status = self.get_status(instance_uuid)
-                if status == "running":
-                    snap = self.get_snapshot(instance_uuid)
-                    domain = snap.get("service_6006_domain")
-                    if domain:
-                        url = normalize_comfyui_url(domain)
-                        # 探测 ComfyUI 是否真正就绪
-                        try:
-                            r = self.session.get(url + "/system_stats", timeout=10, verify=False)
-                            if r.status_code == 200:
-                                return url
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-            time.sleep(interval)
-        raise TimeoutError(f"实例 {instance_uuid} 在 {timeout}s 内未就绪")
+                reason = self.get_status(instance_uuid)
+                if reason == "running":
+                    return self.probe(instance_uuid)
+            except (requests.RequestException, RuntimeError, ValueError) as exc:
+                reason = type(exc).__name__
+            time.sleep(min(interval, max(0, deadline - time.monotonic())))
+        raise TimeoutError(f"实例 {instance_uuid} 服务未就绪（{reason}），未换卡，请核对计费状态")
 
     def resolve_instance_uuid(self):
-        """返回要操作的实例 UUID。
+        pool = self._get_pool()
+        return next((p["uuid"] for p in pool if self.get_status(p["uuid"]) == "running"),
+                    pool[0]["uuid"])
 
-        优先级（开源友好，无硬编码）：
-        1. 环境变量 TSSL_AUTODL_INSTANCE_UUID 显式指定
-        2. 实例池中「当前 running」的实例（跟随实例池实际选中的那个）
-        3. 实例池里第一个实例（自动发现时 = running 优先，其次最早创建）
-        4. 账号下第一个实例
-        """
-        if INSTANCE_UUID:
-            return INSTANCE_UUID
-        # 优先找实例池里 running 的实例
-        try:
-            pool = self._get_pool()
-            for inst in pool:
-                uuid_ = inst.get("uuid")
-                if not uuid_:
-                    continue
-                try:
-                    if self.get_status(uuid_) == "running":
-                        return uuid_
-                except Exception:
-                    continue
-            # 没有 running 的，返回池里第一个
-            first = next((p["uuid"] for p in pool if p.get("uuid")), None)
-            if first:
-                return first
-        except Exception:
-            pass
-        data = self.list_instances(page_size=1)
-        lst = data.get("list", []) if isinstance(data, dict) else []
-        if not lst:
-            raise RuntimeError("AutoDL 账号下没有任何应用实例")
-        return lst[0]["uuid"]
-
-    # ---------- 实例池（算力解耦：主备切换 + 多卡降级）----------
     def list_all_instances(self):
         """列出账号下所有应用实例（不分页取全）。"""
         data = self.list_instances(page_size=100)
@@ -166,46 +132,24 @@ class AutoDLClient:
         return self._get_pool()
 
     def _get_pool(self):
-        """返回实例池（按优先级排序）。
-
-        决定顺序（开源友好，不硬编码任何实例 UUID）：
-        1. 环境变量 TSSL_INSTANCE_POOL：用户手动指定实例池（JSON 数组），按 priority 排序。
-        2. 否则「自动发现」：调用 list_instances 拉取账号下所有实例，
-           running 的排最前（复用），其余按创建时间升序（最早创建的当主力）。
-        3. 兜底：单实例（TSSL_AUTODL_INSTANCE_UUID 或第一个实例）。
-        """
-        # 1. 环境变量手动指定
-        import json as _json
-        raw = os.environ.get("TSSL_INSTANCE_POOL", "")
-        if raw:
-            try:
-                pool = _json.loads(raw)
-                if isinstance(pool, list):
-                    pool = sorted(pool, key=lambda x: x.get("priority", 999))
-                    pool = [p for p in pool if p.get("uuid")]
-                    if pool:
-                        return pool
-            except Exception:
-                pass
-
-        # 2. 自动发现账号下所有实例
-        if getattr(self, "_config_pool_enabled", True):
-            try:
-                import config as _cfg
-                enabled = getattr(_cfg, "INSTANCE_POOL_ENABLED", True)
-            except Exception:
-                enabled = True
-            if enabled:
-                try:
-                    insts = self.list_all_instances()
-                    if insts:
-                        return self._instances_to_pool(insts)
-                except Exception as e:
-                    print(f"[pool] 自动发现实例失败，回退单实例: {e}")
-
-        # 3. 兜底：单实例
-        uuid_ = self.resolve_instance_uuid()
-        return [{"uuid": uuid_, "gpu_spec": "", "region": "", "priority": 0}]
+        raw = os.environ.get("TSSL_INSTANCE_POOL", "").strip()
+        if raw and config.INSTANCE_POOL_ENABLED:
+            pool = json.loads(raw)
+            if not isinstance(pool, list) or not pool or not all(
+                    isinstance(p, dict) and isinstance(p.get("uuid"), str) and p["uuid"].strip()
+                    for p in pool):
+                raise ValueError("实例池配置无效，已停止自动选卡")
+            if len({p["uuid"] for p in pool}) != len(pool):
+                raise ValueError("实例池 UUID 重复")
+            return sorted(pool, key=lambda p: p.get("priority", 999))
+        if INSTANCE_UUID:
+            return [{"uuid": INSTANCE_UUID, "priority": 0}]
+        if not config.INSTANCE_POOL_ENABLED:
+            raise RuntimeError("单实例模式请设置 TSSL_AUTODL_INSTANCE_UUID")
+        pool = self._instances_to_pool(self.list_all_instances())
+        if not pool:
+            raise RuntimeError("未发现应用实例，请检查实例池")
+        return pool
 
     @staticmethod
     def _instances_to_pool(insts):
@@ -243,92 +187,48 @@ class AutoDLClient:
             p["priority"] = i
         return pool
 
-    def pick_available_instance(self, timeout=600):
-        """按优先级逐个尝试开机，返回第一个「成功开机并就绪」的实例信息。
-
-        返回 dict：
-        {
-          "uuid": 最终使用的实例 UUID,
-          "gpu_spec": 规格 ID,
-          "region": 地区说明,
-          "priority": 优先级（0=主力，>0=降级备卡）,
-          "comfyui_url": 就绪后的 ComfyUI 地址,
-          "degraded": 是否发生了降级（用了非主力实例）,
-        }
-
-        逻辑：
-        - 遍历实例池（按 priority 升序），对每个实例：
-          1. 若已 running，直接返回它（无需重新开机）
-          2. 否则尝试 power_on；若报「暂无库存」则跳过，试下一个
-          3. 开机成功后 wait_ready 等就绪，返回
-        - 全部失败则抛出最后一个错误
-        """
-        import config as _cfg
-        pool = self._get_pool()
-        if not pool:
-            raise RuntimeError("实例池为空")
-
-        last_err = None
-        for idx, inst in enumerate(pool):
-            uuid_ = inst.get("uuid")
-            spec = inst.get("gpu_spec", "")
-            region = inst.get("region", "")
-            priority = inst.get("priority", idx)
-            print(f"[pool] 尝试实例 {idx+1}/{len(pool)}：{uuid_} (规格 {spec or '未知'}，{region}) 优先级 {priority}")
-
+    def pick_available_instance(self, timeout=600, *, allow_start=True, on_start=None):
+        """先找已可用的服务。启动结果不明或等待超时时停止，避免重复计费。"""
+        pool = self.get_pool()
+        states = []
+        for p in pool:
             try:
-                status = self.get_status(uuid_)
-            except Exception as e:
-                last_err = e
-                print(f"[pool]   查询状态失败，跳过: {e}")
-                continue
+                state = self.get_status(p["uuid"])
+            except (requests.RequestException, RuntimeError, ValueError):
+                state = "unknown"
+            states.append((p, state))
 
-            if status == "running":
-                # 已在运行，直接复用
+        def result(p, url, owned=False):
+            return {**p, "comfyui_url": url, "started_here": owned,
+                    "degraded": p != pool[0]}
+
+        for p, state in states:
+            if state == "running":
                 try:
-                    url = self.get_comfyui_url(uuid_)
-                    # 确认 ComfyUI 真正就绪
-                    import urllib3
-                    urllib3.disable_warnings()
-                    r = self.session.get(url + "/system_stats", timeout=10, verify=False)
-                    if r.status_code == 200:
-                        print(f"[pool]   ✅ 实例已在运行且就绪: {url}")
-                        return self._pool_result(uuid_, spec, region, priority, url, idx > 0)
-                except Exception:
-                    # 状态是 running 但服务未就绪，继续尝试开机流程
-                    print(f"[pool]   实例状态 running 但服务未就绪，尝试重新确认...")
-
-            # 尝试开机
+                    return result(p, self.probe(p["uuid"]))
+                except (ValueError, RuntimeError, requests.RequestException):
+                    continue
+        for p, state in states:
+            if state in ("running", "starting", "booting"):
+                return result(p, self.wait_ready(p["uuid"], timeout))
+        if not allow_start:
+            raise RuntimeError("没有已运行的编剧实例，请先开机或直接用原文生成")
+        if any(st not in ("stopped", "shutdown") for _, st in states):
+            raise RuntimeError("实例状态未确定，暂停开机，请先刷新状态")
+        for p, _ in states:
+            uid = p["uuid"]
             try:
-                self.power_on(uuid_, wait_ready=False)
-            except Exception as e:
-                msg = str(e)
-                last_err = e
-                print(f"[pool]   开机失败: {msg[:80]}")
+                self.power_on(uid, wait_ready=False)
+            except NoStock:
                 continue
-
-            # 等待就绪
-            try:
-                url = self.wait_ready(uuid_, timeout=timeout)
-                print(f"[pool]   ✅ 开机成功并就绪: {url}")
-                return self._pool_result(uuid_, spec, region, priority, url, idx > 0)
-            except Exception as e:
-                last_err = e
-                print(f"[pool]   开机后未就绪: {str(e)[:80]}")
-                continue
-
-        raise RuntimeError(f"实例池中所有实例都不可用: {last_err}")
-
-    @staticmethod
-    def _pool_result(uuid_, spec, region, priority, url, degraded):
-        return {
-            "uuid": uuid_,
-            "gpu_spec": spec,
-            "region": region,
-            "priority": priority,
-            "comfyui_url": url,
-            "degraded": degraded,
-        }
+            except Exception as exc:
+                if on_start:
+                    on_start(uid, False)
+                raise RuntimeError(f"{uid} 开机未确认，未换卡，请核对控制台。{type(exc).__name__}") from exc
+            if on_start:
+                on_start(uid, True)
+            return result(p, self.wait_ready(uid, timeout), True)
+        raise NoStock("实例池均明确返回算力或库存不足")
 
     def get_comfyui_url(self, instance_uuid=None):
         """开机状态下直接查当前 ComfyUI 地址（6006 端口），返回完整 https 地址。"""

@@ -7,7 +7,7 @@
 步骤：
 1. 动态获取实例 SSH 信息（从实例池选中的实例 snapshot 读取，不硬编码）
 2. 检查 llama_cpp 是否可用（镜像已装）
-3. 上传 llm_server.py 到实例 /root/
+3. 上传 llm_server.py 到实例 /root/tssl_llm_server.py
 4. 若 8001 端口无服务，nohup 后台启动
 5. 轮询验证 /v1/models 就绪
 
@@ -15,7 +15,6 @@
 前提：实例已开机（running）
 """
 import paramiko
-import time
 import os
 import sys
 
@@ -42,101 +41,42 @@ def _get_ssh_info(instance_uuid=None):
     }
 
 
-_SSH = None
+def connect(instance_uuid):
+    info = _get_ssh_info(instance_uuid)
+    info.pop("uuid")
+    client = paramiko.SSHClient()
+    client.load_system_host_keys()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client.connect(**info, timeout=25, banner_timeout=25, auth_timeout=25,
+                   allow_agent=False, look_for_keys=False)
+    return client
 
 
-def _ssh():
-    """复用 SSH 连接（惰性建立）。"""
-    global _SSH
-    if _SSH is None:
-        info = _get_ssh_info()
-        print(f"连接实例 SSH: {info['hostname']}:{info['port']} (uuid={info['uuid'][:12]})")
-        cli = paramiko.SSHClient()
-        cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        cli.connect(**{k: v for k, v in info.items() if k != "uuid"},
-                    timeout=30, banner_timeout=30, auth_timeout=30)
-        _SSH = cli
-    return _SSH
+def start_server(client, port):
+    """仅启动本项目的服务，不停止占用端口的其他进程。"""
+    port = int(port)
+    python = "/root/miniconda3/bin/python"
+    _, out, _ = client.exec_command(f"{python} -c 'import llama_cpp, fastapi, uvicorn'", timeout=30)
+    if out.channel.recv_exit_status():
+        raise RuntimeError("实例缺少编剧运行环境，请检查 llama_cpp、fastapi 和 uvicorn")
+    # flock 在模型加载期间也能防止重复部署。
+    command = (f"exec flock -n /root/.tssl-{port}.lock {python} "
+               f"/root/tssl_llm_server.py --host 127.0.0.1 --port {port}")
+    with client.open_sftp() as sftp:
+        sftp.put(LOCAL_SERVER, "/root/tssl_llm_server.py")
+        with sftp.open("/root/tssl_start_llm.sh", "w") as f:
+            f.write(command + "\n")
+    _, out, _ = client.exec_command(
+        "nohup bash /root/tssl_start_llm.sh </dev/null >>/root/tssl_llm.log 2>&1 &", timeout=15)
+    if out.channel.recv_exit_status():
+        raise RuntimeError("编剧启动失败，请检查 /root/tssl_llm.log")
 
 
-def _ssh_cmd(cmd, timeout=60):
-    cli = _ssh()
-    _, so, se = cli.exec_command(cmd, timeout=timeout)
-    o = so.read().decode(errors="replace").strip()
-    e = se.read().decode(errors="replace").strip()
-    return o, e
-
-
-def _upload(local, remote):
-    cli = _ssh()
-    sftp = cli.open_sftp()
-    sftp.put(local, remote)
-    sftp.close()
-
-
-def check_llama_cpp():
-    o, e = _ssh_cmd("/root/miniconda3/bin/python -c 'import llama_cpp; print(\"llama_cpp\", llama_cpp.__version__)' 2>&1")
-    print("=== llama_cpp 检查 ===")
-    print(o)
-    if "llama_cpp" in o:
-        return True
-    print("[warn] llama_cpp 未装，尝试安装 ...")
-    o, e = _ssh_cmd("/root/miniconda3/bin/python -m pip install llama-cpp-python -q 2>&1 | tail -3", timeout=300)
-    print(o)
-    return False
-
-
-def start_server():
-    o, _ = _ssh_cmd("curl -sS --max-time 3 http://127.0.0.1:8001/v1/models 2>&1 | head -3")
-    if '"object"' in o:
-        print("8001 已有服务，跳过启动")
-        return
-    print("启动 LLM 服务（独立脚本 + nohup）...")
-    # 关键：用独立 start_llm.sh 脚本 + nohup 启动，
-    # 直接 exec_command "nohup python ... &" 的进程会随 SSH 会话关闭而被清理。
-    start_script = """#!/bin/bash
-pkill -f llm_server.py 2>/dev/null
-sleep 1
-cd /root
-/root/miniconda3/bin/python /root/llm_server.py --host 0.0.0.0 --port 8001 >> /root/llm_server.log 2>&1
-"""
-    cli = _ssh()
-    sftp = cli.open_sftp()
-    with sftp.open("/root/start_llm.sh", "w") as f:
-        f.write(start_script)
-    sftp.close()
-    cli.exec_command("chmod +x /root/start_llm.sh")
-    cli.exec_command("nohup bash /root/start_llm.sh > /dev/null 2>&1 &")
-    print("已后台启动，日志 /root/llm_server.log")
-
-
-def wait_ready(timeout=300):
-    print("=== 等待 LLM 就绪（加载 GGUF 模型约 30-60 秒）===")
-    start = time.time()
-    while time.time() - start < timeout:
-        o, _ = _ssh_cmd("curl -sS --max-time 5 http://127.0.0.1:8001/v1/models 2>&1 | head -3")
-        if "Qwen" in o or '"object"' in o:
-            print("LLM 就绪！")
-            print(o)
-            return True
-        lg, _ = _ssh_cmd("tail -2 /root/llm_server.log 2>/dev/null")
-        print(f"[{int(time.time()-start)}s] 未就绪 | {lg[:120]}")
-        time.sleep(10)
-    print("等待超时，请检查 /root/llm_server.log")
-    return False
-
-
-def main():
-    instance_uuid = sys.argv[1] if len(sys.argv) > 1 else None
-    print("==== 部署编剧 LLM（复用镜像内置 Qwen GGUF，幂等）====")
-    check_llama_cpp()
-    _upload(LOCAL_SERVER, "/root/llm_server.py")
-    print("已上传 llm_server.py")
-    start_server()
-    wait_ready()
-    if _SSH:
-        _SSH.close()
+def main(instance_uuid=None):
+    from llm_tunnel import ensure_tunnel
+    ensure_tunnel(instance_uuid=instance_uuid)
+    print("目标实例上的编剧模型已就绪")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1] if len(sys.argv) > 1 else None)

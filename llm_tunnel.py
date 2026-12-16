@@ -18,48 +18,27 @@ import time
 import socket
 import select
 
-import paramiko
-
-
-def _get_ssh_info():
-    import autodl_control as ac
-    c = ac.AutoDLClient()
-    uuid_ = c.resolve_instance_uuid()
-    snap = c.get_snapshot(uuid_)
-    ssh_port = snap.get("ssh_port") or 22
-    proxy_host = snap.get("proxy_host") or "connect.westd.seetacloud.com"
-    password = snap.get("root_password") or ""
-    return {
-        "hostname": proxy_host,
-        "port": int(ssh_port),
-        "username": "root",
-        "password": password,
-    }
-
-
-REMOTE_LLM_PORT = 8001   # 实例上 LLM 服务端口
-LOCAL_LLM_PORT = 8001    # 本机映射端口
+import requests
+import config
+import deploy_llm
 
 
 class _Tunnel:
-    def __init__(self):
+    def __init__(self, uid, remote, local):
+        self.target = (uid, remote, local)
         self._client = None
         self._transport = None
         self._server_sock = None
         self._stop = threading.Event()
 
     def start(self):
-        info = _get_ssh_info()
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        client.connect(**info, timeout=25, banner_timeout=25, auth_timeout=25)
-        self._client = client
+        uid, remote, local = self.target
+        client = self._client = deploy_llm.connect(uid)
         self._transport = client.get_transport()
 
         # 本地监听
         self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_sock.bind(("127.0.0.1", LOCAL_LLM_PORT))
+        self._server_sock.bind(("127.0.0.1", local))
         self._server_sock.listen(16)
         self._server_sock.settimeout(1.0)
 
@@ -81,7 +60,7 @@ class _Tunnel:
         try:
             chan = self._transport.open_channel(
                 "direct-tcpip",
-                ("127.0.0.1", REMOTE_LLM_PORT),
+                ("127.0.0.1", self.target[1]),
                 local_conn.getpeername(),
             )
         except Exception:
@@ -135,46 +114,45 @@ _tunnel = None
 _tunnel_lock = threading.Lock()
 
 
-def _port_alive(port):
-    s = socket.socket()
-    s.settimeout(1)
-    try:
-        s.connect(("127.0.0.1", port))
-        s.close()
+def _model_ready(url):
+    with requests.Session() as session:
+        session.trust_env = False
+        try:
+            r = session.get(url + "/models", timeout=6, allow_redirects=False)
+        except requests.RequestException:
+            return False
+        if r.status_code != 200 or not any(
+                m.get("id") == config.LLM_MODEL for m in r.json().get("data", [])):
+            raise RuntimeError("远端编剧服务的模型不匹配，请检查端口及 TSSL_LLM_MODEL")
         return True
-    except Exception:
-        return False
 
 
-def ensure_tunnel(remote_port=None, local_port=None):
-    """确保隧道存在，返回本机 LLM base_url（http://127.0.0.1:<local>/v1）。"""
-    global _tunnel, REMOTE_LLM_PORT, LOCAL_LLM_PORT
-    if remote_port:
-        REMOTE_LLM_PORT = remote_port
-    if local_port:
-        LOCAL_LLM_PORT = local_port
-
+def ensure_tunnel(remote_port=None, local_port=None, *, instance_uuid=None):
+    global _tunnel
+    import autodl_control as ac
+    uid = instance_uuid or ac.AutoDLClient().resolve_instance_uuid()
+    remote = remote_port or config.LLM_REMOTE_PORT
+    local = local_port or config.LLM_LOCAL_PORT
+    url = f"http://127.0.0.1:{local}/v1"
     with _tunnel_lock:
-        if _tunnel is not None and _port_alive(LOCAL_LLM_PORT):
-            return f"http://127.0.0.1:{LOCAL_LLM_PORT}/v1"
-
-        if _tunnel is not None:
-            try:
-                _tunnel.close()
-            except Exception:
-                pass
+        if _tunnel:
+            if (_tunnel.target == (uid, remote, local) and _tunnel._transport.is_active()
+                    and _model_ready(url)):
+                return url
+            _tunnel.close()
             _tunnel = None
-
-        _tunnel = _Tunnel()
-        _tunnel.start()
-        # 等监听就绪
-        for _ in range(20):
-            if _port_alive(LOCAL_LLM_PORT):
-                break
-            time.sleep(0.3)
-        return f"http://127.0.0.1:{LOCAL_LLM_PORT}/v1"
-
-
-if __name__ == "__main__":
-    url = ensure_tunnel()
-    print("LLM base_url =", url)
+        tunnel = _Tunnel(uid, remote, local)
+        try:
+            tunnel.start()
+            if not _model_ready(url):
+                deploy_llm.start_server(tunnel._client, remote)
+                deadline = time.monotonic() + 180
+                while not _model_ready(url):
+                    if time.monotonic() >= deadline or not tunnel._transport.is_active():
+                        raise RuntimeError("编剧模型未就绪，请检查 /root/tssl_llm.log 或使用原文生成")
+                    time.sleep(3)
+            _tunnel = tunnel
+            return url
+        except Exception:
+            tunnel.close()
+            raise

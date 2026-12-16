@@ -61,16 +61,10 @@ def run_pipeline(theme: str, workflow_path: str = None, ref_images: list = None)
     uploaded = []
     for local_name in ref_images:
         local_path = f"{config.REFS_DIR}/{local_name}"
-        try:
-            server_name = m3.upload_image_to_server(client, local_path)
-            uploaded.append(server_name)
-            print(f"  已上传参考图: {local_name} -> {server_name}")
-        except Exception as e:
-            print(f"  ⚠ 上传失败 {local_name}: {e}")
+        uploaded.append(m3.upload_image_to_server(client, local_path))
 
-    # 用服务器端文件名替换
     for item in batch:
-        item["ref_images"] = uploaded if uploaded else item["ref_images"]
+        item["ref_images"] = uploaded
 
     results = m3.generate_batch(wf, batch, client)
     shot_paths = [r["path"] for r in results]

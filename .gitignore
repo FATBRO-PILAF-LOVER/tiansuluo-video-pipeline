@@ -37,3 +37,12 @@ stageA_单镜头验证.py
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# 仅供本机使用的协作偏好、项目记忆与工具配置
+/AGENTS.md
+/PROJECT_MEMORY.md
+/.agents/
+/.codex/
+.env.*
+!.env.example
+*.bundle

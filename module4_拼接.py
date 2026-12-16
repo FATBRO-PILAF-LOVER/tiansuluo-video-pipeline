@@ -9,6 +9,8 @@
 import os
 import subprocess
 import time
+import tempfile
+import re
 
 import config
 
@@ -18,69 +20,59 @@ def _ffmpeg_path():
     import shutil
     p = shutil.which("ffmpeg")
     if not p:
-        raise FileNotFoundError(
-            "未找到 ffmpeg。请先安装 FFmpeg 并加入 PATH，"
-            "或把 ffmpeg.exe 放到 E:\\天素罗\\视频流水线\\ 目录下。"
-        )
+        try:
+            from imageio_ffmpeg import get_ffmpeg_exe
+            return get_ffmpeg_exe()
+        except (ImportError, RuntimeError) as exc:
+            raise FileNotFoundError("请安装 FFmpeg 或 imageio-ffmpeg 后再提交故事") from exc
     return p
 
 
-def _run(cmd: list):
-    print("执行:", " ".join(cmd))
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError("FFmpeg 出错:\n" + r.stderr)
+def _run(cmd: list, cwd=None):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, encoding="utf-8", errors="replace")
+    if r.returncode:
+        raise RuntimeError("FFmpeg 拼接失败 " + r.stderr[-260:])
     return r
 
 
-def concat_shots(shot_paths: list, output_path=None, fps=24, width=768, height=768):
-    """把多个片段按顺序拼接成成片。
+def _streams(ffmpeg, path):
+    result = subprocess.run([ffmpeg, "-hide_banner", "-i", path], capture_output=True,
+                            encoding="utf-8", errors="replace")
+    size = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", result.stderr)
+    if not size:
+        raise ValueError("无法读取分段的视频轨")
+    return int(size[1]), int(size[2]), "Audio:" in result.stderr
 
-    shot_paths: 按 shot_id 排序的 mp4 路径列表
-    output_path: 输出路径，默认 E:/天素罗/视频流水线/final/成片_时间戳.mp4
-    """
+
+def concat_shots(shot_paths, output_path=None, fps=24, width=None, height=None):
+    """默认沿用第一段的尺寸，为没有音轨的片段补静音。"""
     ffmpeg = _ffmpeg_path()
     if not shot_paths:
         raise ValueError("没有可拼接的片段")
-
     if output_path is None:
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        output_path = f"{config.FINAL_DIR}/成片_{ts}.mp4"
-
-    # 1. 统一规格：逐个转成标准中间文件
-    normalized = []
-    tmp_dir = f"{config.OUTPUTS_DIR}/_norm"
-    os.makedirs(tmp_dir, exist_ok=True)
-    for i, p in enumerate(shot_paths, start=1):
-        out = f"{tmp_dir}/n{i:02d}.mp4"
-        cmd = [
-            ffmpeg, "-y", "-i", p,
-            "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                   f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black",
-            "-r", str(fps),
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-an",  # 阶段A先不处理音频
-            out,
-        ]
-        _run(cmd)
-        normalized.append(out)
-
-    # 2. 写 concat 列表
-    list_file = f"{tmp_dir}/filelist.txt"
-    with open(list_file, "w", encoding="utf-8") as f:
-        for n in normalized:
-            # concat demuxer 需要转义路径，这里统一用正斜杠
-            f.write(f"file '{n.replace(chr(92), '/')}'\n")
-
-    # 3. 拼接
-    cmd = [
-        ffmpeg, "-y", "-f", "concat", "-safe", "0",
-        "-i", list_file,
-        "-c", "copy",
-        output_path,
-    ]
-    _run(cmd)
-
+        output_path = f"{config.FINAL_DIR}/成片_{time.time_ns()}.mp4"
+    with tempfile.TemporaryDirectory(dir=config.OUTPUTS_DIR) as tmp:
+        names = []
+        for i, path in enumerate(shot_paths):
+            w, h, audio = _streams(ffmpeg, path)
+            width, height = width or w, height or h
+            inputs = ["-i", path]
+            if not audio:
+                inputs += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+            name = f"part{i}.mp4"
+            _run([ffmpeg, "-nostdin", *inputs, "-map", "0:v:0", "-map", "0:a:0" if audio else "1:a:0",
+                  "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                  "-r", str(fps), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                  "-c:a", "aac", "-ar", "48000", "-ac", "2", "-af", "apad", "-shortest",
+                  os.path.join(tmp, name)])
+            names.append(name)
+        manifest = os.path.join(tmp, "files.txt")
+        with open(manifest, "w", encoding="utf8") as f:
+            for name in names:
+                f.write(f"file '{name}'\n")
+        _run([ffmpeg, "-y", "-f", "concat", "-i", "files.txt", "-c", "copy", "-movflags",
+              "+faststart", os.path.abspath(output_path)], cwd=tmp)
     return output_path
 
 

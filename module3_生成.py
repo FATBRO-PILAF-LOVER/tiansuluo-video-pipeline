@@ -6,15 +6,27 @@ ComfyUI 对外提供标准 HTTP API：
 - GET  /history/{id}    查询任务状态，成功后含输出文件
 - GET  /view            下载生成的文件
 
-流程：构造 workflow → 提交 → 轮询 → 失败重试 → 下载。
+一次提交，按 prompt_id 查询和恢复下载。
 """
 
+import copy
+import mimetypes
+import os
+import re
 import json
 import time
 import uuid
 import requests
 
 import config
+
+
+class SubmissionUnknown(RuntimeError):
+    """提交结果不明，禁止直接重发。"""
+
+
+class GenerationFailed(RuntimeError):
+    """服务端明确报告运行失败。"""
 
 
 class ComfyUIClient:
@@ -38,12 +50,43 @@ class ComfyUIClient:
         return c.get_comfyui_url(uuid_)
 
     # ---------- 底层请求 ----------
-    def _post_prompt(self, workflow: dict) -> str:
-        url = f"{self.base_url}/prompt"
-        payload = {"prompt": workflow, "client_id": str(uuid.uuid4())}
-        r = self.session.post(url, json=payload, timeout=60)
+    def resolve_aspect(self, ratio):
+        node = "ZealmanH3PickReferenceMedia"
+        r = self.session.get(f"{self.base_url}/object_info/{node}", timeout=20)
         r.raise_for_status()
-        return r.json()["prompt_id"]
+        fields = r.json()[node]["input"]
+        for group in ("required", "optional"):
+            spec = fields.get(group, {}).get("aspect_ratio")
+            if not spec:
+                continue
+            choices = spec[0] if isinstance(spec[0], list) else (
+                spec[1].get("options", []) if len(spec) > 1 else [])
+            for option in choices:
+                if isinstance(option, str) and re.search(
+                        rf"(?<![\d:]){re.escape(ratio)}(?![\d:])", option.replace(" ", "")):
+                    return option
+        raise ValueError(f"H3 节点未公布 {ratio} 画幅，已停止提交，请检查节点选项")
+
+    def queue_idle(self):
+        r = self.session.get(f"{self.base_url}/queue", timeout=10)
+        r.raise_for_status()
+        q = r.json()
+        return q.get("queue_running") == [] and q.get("queue_pending") == []
+
+    def _post_prompt(self, workflow: dict) -> str:
+        payload = {"prompt": workflow, "client_id": str(uuid.uuid4())}
+        try:
+            r = self.session.post(f"{self.base_url}/prompt", json=payload, timeout=60,
+                                  allow_redirects=False)
+            if r.status_code in (400, 401, 403, 422):
+                raise GenerationFailed(f"ComfyUI 拒绝此工作流（HTTP {r.status_code}），请检查节点参数和权限")
+            r.raise_for_status()
+            pid = r.json()["prompt_id"]
+            if not isinstance(pid, str) or not re.fullmatch(r"[\w-]+", pid):
+                raise ValueError("无效任务号")
+            return pid
+        except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+            raise SubmissionUnknown(f"提交结果未知，请先核对 ComfyUI 队列和历史。客户端编号 {payload['client_id']}") from exc
 
     def _get_history(self, prompt_id: str) -> dict:
         url = f"{self.base_url}/history/{prompt_id}"
@@ -56,48 +99,39 @@ class ComfyUIClient:
         params = {"filename": filename, "subfolder": subfolder, "type": output_type}
         r = self.session.get(url, params=params, timeout=300)
         r.raise_for_status()
-        with open(save_path, "wb") as f:
+        if not r.content or "text/" in r.headers.get("Content-Type", "") or b"ftyp" not in r.content[:64]:
+            raise ValueError("下载结果不是有效的 MP4 文件头，请重新取回")
+        tmp = str(save_path) + ".part"
+        with open(tmp, "wb") as f:
             f.write(r.content)
+        os.replace(tmp, save_path)
         return save_path
 
-    # ---------- 高层接口 ----------
-    def generate_one(self, workflow: dict, save_path: str,
-                     poll_interval=None, timeout=None) -> str:
-        """提交一个生成任务，轮询直到成功，下载到 save_path，返回路径。
+    def generate_one(self, workflow, save_path, poll_interval=None, timeout=None):
+        pid = self._post_prompt(workflow)
+        print(f"已提交 prompt_id={pid}。中断后用 resume_one 取回。")
+        return self.resume_one(pid, save_path, poll_interval, timeout)
 
-        失败自动重试（最多 MAX_RETRY 次，指数退避）。
-        """
-        poll_interval = poll_interval or config.POLL_INTERVAL_SEC
-        timeout = timeout or config.POLL_TIMEOUT_SEC
-
-        last_err = None
-        for attempt in range(config.MAX_RETRY + 1):
-            try:
-                prompt_id = self._post_prompt(workflow)
-                output = self._poll(prompt_id, poll_interval, timeout)
-                # 提取第一个视频文件
-                fn, sub, otype = self._extract_output(output)
-                return self._download(fn, sub, otype, save_path)
-            except Exception as e:
-                last_err = e
-                if attempt < config.MAX_RETRY:
-                    backoff = config.RETRY_BACKOFF[min(attempt, len(config.RETRY_BACKOFF) - 1)]
-                    time.sleep(backoff)
-        raise RuntimeError(f"生成失败（已重试 {config.MAX_RETRY} 次）: {last_err}")
+    def resume_one(self, prompt_id, save_path, poll_interval=None, timeout=None):
+        history = self._poll(prompt_id, poll_interval or config.POLL_INTERVAL_SEC,
+                             timeout if timeout is not None else config.POLL_TIMEOUT_SEC)
+        return self._download(*self._extract_output(history), save_path)
 
     def _poll(self, prompt_id, interval, timeout):
-        """轮询任务直到成功，返回 history 里的输出节点结果。"""
-        start = time.time()
-        while time.time() - start < timeout:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             history = self._get_history(prompt_id)
-            if history:
-                status = history.get("status", {})
-                if status.get("completed"):
-                    return history
-                if status.get("status_str") == "error":
-                    raise RuntimeError("ComfyUI 任务报错: " + json.dumps(status, ensure_ascii=False))
-            time.sleep(interval)
-        raise TimeoutError(f"任务超时（>{timeout}s）")
+            status = history.get("status", {})
+            if status.get("status_str") == "error":
+                for event, detail in reversed(status.get("messages", [])):
+                    if event == "execution_error":
+                        raise GenerationFailed(f"{detail.get('node_type')} 运行失败，"
+                                               f"{str(detail.get('exception_message'))[:180]}")
+                raise GenerationFailed(f"ComfyUI 任务 {prompt_id} 运行失败")
+            if status.get("completed"):
+                return history
+            time.sleep(min(interval, max(0, deadline - time.monotonic())))
+        raise TimeoutError(f"等待超时，保留原任务 {prompt_id}")
 
     @staticmethod
     def _extract_output(history: dict):
@@ -148,7 +182,6 @@ def generate_batch(workflow_template: dict, prompt_batch: list,
     # 阶段 A 先串行跑通，后续阶段再升级并发
     for item in prompt_batch:
         wf = inject_prompt(workflow_template, item)
-        wf = inject_ref_images(wf, item)   # 注入多图参考
         save_path = f"{config.OUTPUTS_DIR}/shot_{item['shot_id']:02d}.mp4"
         path = client.generate_one(wf, save_path)
         results.append({"shot_id": item["shot_id"], "path": path})
@@ -157,67 +190,59 @@ def generate_batch(workflow_template: dict, prompt_batch: list,
     return results
 
 
-def inject_prompt(workflow: dict, item: dict) -> dict:
-    """把提示词/时长注入 Zealman 工作流的 ZealmanH3PickReferenceMedia 节点。
+def media_inputs(workflow):
+    matches = [n["inputs"] for n in workflow.values()
+               if n.get("class_type") == "ZealmanH3PickReferenceMedia"]
+    if len(matches) != 1:
+        raise ValueError("模板需要且只能有一个 ZealmanH3PickReferenceMedia 节点")
+    return matches[0]
 
-    真实结构（从 history 抓取确认）：
-    - 节点 class_type = "ZealmanH3PickReferenceMedia"
-    - inputs.prompt   = 结构化提示词全文
-    - inputs.seconds  = 单段时长（秒）
-    """
-    import copy
+
+def inject_prompt(workflow, item):
+    """默认直接输出原片。保留源模板，旧版 RTX 分支仅供显式调试。"""
     wf = copy.deepcopy(workflow)
+    if not item.get("use_rtx", False):
+        for key, node in list(wf.items()):
+            if node.get("class_type") != "RTXVideoSuperResolution":
+                continue
+            source = node["inputs"]["images"]
+            for downstream in wf.values():
+                inputs = downstream.get("inputs", {})
+                for field, link in inputs.items():
+                    if link == [key, 0]:
+                        inputs[field] = source
+            del wf[key]
+    inputs = media_inputs(wf)
+    inputs["prompt"] = item["prompt"]
+    inputs["seconds"] = int(item["duration_sec"])
+    if item.get("aspect_ratio"):
+        inputs["aspect_ratio"] = item["aspect_ratio"]
+    for k in inputs:
+        if k.startswith(("ref_image_", "ref_audio_", "ref_video_")):
+            inputs[k] = ""
+    inputs["media_files"] = "[]"
+    return inject_ref_images(wf, item)
 
-    for node in wf.values():
-        if node.get("class_type") == "ZealmanH3PickReferenceMedia":
-            node["inputs"]["prompt"] = item["prompt"]
-            if item.get("duration_sec"):
-                node["inputs"]["seconds"] = int(item["duration_sec"])
+
+def inject_ref_images(workflow, item, client=None):
+    wf = copy.deepcopy(workflow)
+    refs = item.get("ref_images") or []
+    if len(refs) > config.REF_IMAGE_MAX or any(not name for name in refs):
+        raise ValueError("参考图过多或上传结果为空")
+    inputs = media_inputs(wf)
+    for i in range(config.REF_IMAGE_MAX):
+        inputs[f"ref_image_{i}"] = refs[i] if i < len(refs) else ""
     return wf
 
 
-def inject_ref_images(workflow: dict, item: dict, client=None) -> dict:
-    """把多张参考图注入 ZealmanH3PickReferenceMedia 的 ref_image_0..8 槽位。
-
-    原生支持最多 9 张参考图 + 3 参考视频 + 3 参考音频。
-    item["ref_images"] = [文件名列表]（需已通过 client.upload_image 上传到服务器）
-    """
-    import copy
-    wf = copy.deepcopy(workflow)
-
-    refs = item.get("ref_images") or config.CHARACTER_REF_IMAGES
-    for node in wf.values():
-        if node.get("class_type") == "ZealmanH3PickReferenceMedia":
-            inputs = node["inputs"]
-            # 先清空所有图槽
-            for k in list(inputs.keys()):
-                if k.startswith("ref_image_"):
-                    inputs[k] = ""
-            # 依次填入
-            for i, fn in enumerate(refs[:9]):
-                inputs[f"ref_image_{i}"] = fn
-    return wf
-
-
-# ---------- 参考图上传 ----------
-def upload_image_to_server(client: ComfyUIClient, local_path: str) -> str:
-    """把本地参考图上传到 ComfyUI 服务器，返回服务器端文件名。
-
-    参考图必须先上传，才能在 ref_image_N 槽位中引用。
-    """
-    import os
-    url = f"{client.base_url}/upload/image"
+def upload_image_to_server(client, local_path):
+    name = os.path.basename(local_path)
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
     with open(local_path, "rb") as f:
-        r = client.session.post(
-            url,
-            files={"image": (os.path.basename(local_path), f, "image/png")},
-            data={"overwrite": "true"},
-            timeout=120,
-        )
+        r = client.session.post(f"{client.base_url}/upload/image",
+                                files={"image": (name, f, mime)}, timeout=120)
     r.raise_for_status()
-    return r.json().get("name", os.path.basename(local_path))
-
-
-if __name__ == "__main__":
-    print("模块3：需要先提供 ComfyUI workflow 模板 JSON 才能联调。")
-    print("请先在 ComfyUI 界面跑通一次，导出 workflow JSON 放入 workflow/ 目录。")
+    result = r.json()
+    if not result.get("name"):
+        raise RuntimeError(f"未收到参考图 {name} 的文件名")
+    return "/".join(filter(None, [result.get("subfolder"), result["name"]]))
