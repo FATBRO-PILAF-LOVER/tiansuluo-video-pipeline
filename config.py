@@ -9,10 +9,10 @@ import os
 # 项目根目录的 .env 存放个人密钥（AutoDL token 等）。
 # .env 已被 .gitignore 忽略，开源时只提供 .env.example 模板。
 def _load_dotenv():
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    env_path = os.getenv("TSSL_ENV_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
     if not os.path.exists(env_path):
         return
-    with open(env_path, "r", encoding="utf-8") as f:
+    with open(env_path, "r", encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -21,7 +21,7 @@ def _load_dotenv():
             key = key.strip()
             val = val.strip()
             # 只设置尚未在环境中存在的变量（环境变量优先级更高）
-            if key and val and key not in os.environ:
+            if key.startswith("TSSL_") and val and key not in os.environ:
                 os.environ[key] = val
 
 _load_dotenv()
@@ -29,11 +29,12 @@ _load_dotenv()
 # ============ 路径配置 ============
 # BASE_DIR 默认为项目所在目录（开源友好：解压到哪都能跑），
 # 也可用环境变量 TSSL_BASE_DIR 覆盖到任意目录。
-BASE_DIR = os.environ.get("TSSL_BASE_DIR") or os.path.dirname(os.path.abspath(__file__))
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.abspath(os.environ.get("TSSL_BASE_DIR") or PROJECT_DIR)
 REFS_DIR = os.path.join(BASE_DIR, "refs")          # 天素罗参考图
 OUTPUTS_DIR = os.path.join(BASE_DIR, "outputs")     # 生成的分镜片段
 FINAL_DIR = os.path.join(BASE_DIR, "final")         # 拼接后的成片
-WORKFLOW_DIR = os.path.join(BASE_DIR, "workflow")   # ComfyUI workflow 模板
+WORKFLOW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workflow")   # ComfyUI workflow 模板
 LOGS_DIR = os.path.join(BASE_DIR, "logs")           # 运行日志
 PROMPTS_DIR = os.path.join(BASE_DIR, "prompts")     # 分镜表 JSON 存档
 CHARACTER_LIB_DIR = os.path.join(BASE_DIR, "角色仓库")  # 角色仓库（每角色一个子文件夹）
@@ -47,7 +48,7 @@ CHAR_IMAGE_MAX = 1         # 每个角色参考图上限（用户规则）
 # ============ 角色设定（可配置，便于开源换角色）============
 def _load_character_config():
     import json
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "角色配置.json")
+    path = os.environ.get("TSSL_CHARACTER_CONFIG") or os.path.join(PROJECT_DIR, "角色配置.json")
     keys = ("角色名称", "角色锚点描述", "负面提示词", "内容红线说明", "一致性强调")
     try:
         with open(path, encoding="utf-8-sig") as f:
@@ -66,13 +67,11 @@ CHARACTER_ANCHOR = _CHAR_CFG["角色锚点描述"]
 NEGATIVE_PROMPT = _CHAR_CFG["负面提示词"]
 CONTENT_REDLINE = _CHAR_CFG["内容红线说明"]
 CONSISTENCY_EMPHASIS = _CHAR_CFG["一致性强调"]
+ACTION_GUIDE = _CHAR_CFG.get("动作要求", "")
+ACTION_REPLACEMENTS = _CHAR_CFG.get("编剧动作替换", {})
 
-# ============ 编剧 LLM（开源模型，复用镜像内置 GGUF + llama.cpp）============
-# 实际部署：镜像已预置 Qwen3-VL-8B-Instruct-abliterated GGUF 模型（无审查、非thinking，4.7G），
-# llm_server.py 用 llama_cpp 加载，跑在实例 8001 端口，
-# 通过 SSH 隧道（llm_tunnel.py）映射到本机 127.0.0.1:8001。
-# 若不设 TSSL_LLM_BASE_URL，module1 会自动调用 llm_tunnel.ensure_tunnel() 建隧道。
-LLM_BASE_URL = os.environ.get("TSSL_LLM_BASE_URL", "")   # 留空=自动走 SSH 隧道
+# ============ 编剧（独立接口、本地 llama.cpp 或已启动的实例）============
+LLM_BASE_URL = os.environ.get("TSSL_LLM_BASE_URL", "")   # auto 模式优先显式接口，其次本机，再尝试已有实例
 LLM_API_KEY = os.environ.get("TSSL_LLM_API_KEY", "EMPTY")   # 本地部署无需真 key
 LLM_MODEL = os.environ.get("TSSL_LLM_MODEL", "Qwen3-VL-8B-Instruct-abliterated")
 
@@ -90,8 +89,8 @@ COMFYUI_TOKEN = os.environ.get("TSSL_COMFYUI_TOKEN", "")
 # ============ 生成参数 ============
 SHOT_DURATION_MIN = 4   # 单镜头最短秒数
 SHOT_DURATION_MAX = 10  # 单镜头最长秒数
-TOTAL_DURATION_MIN = 15  # 成片最短
-TOTAL_DURATION_MAX = 24  # 成片最长
+TOTAL_DURATION_MIN = 6   # 未指定时的默认单片时长
+TOTAL_DURATION_MAX = int(os.getenv('TSSL_MAX_CLIP_SECONDS', '24'))  # 单片上限由工作流决定
 RESOLUTION = "768p"      # H3 开源权重最高 768p
 
 # ============ 故事模式（输入大纲 → LLM 拆段 → 分段生成 → 拼接）============
@@ -114,6 +113,6 @@ INSTANCE_POOL_ENABLED = os.environ.get("TSSL_INSTANCE_POOL_ENABLED", "1") == "1"
 
 def ensure_dirs():
     """确保所有目录存在。"""
-    for d in (REFS_DIR, OUTPUTS_DIR, FINAL_DIR, WORKFLOW_DIR, LOGS_DIR, PROMPTS_DIR,
+    for d in (REFS_DIR, OUTPUTS_DIR, FINAL_DIR, LOGS_DIR, PROMPTS_DIR,
               CHARACTER_LIB_DIR, UPLOAD_DIR):
         os.makedirs(d, exist_ok=True)

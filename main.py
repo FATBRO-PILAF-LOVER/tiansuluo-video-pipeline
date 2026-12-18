@@ -1,89 +1,122 @@
-# -*- coding: utf-8 -*-
-"""天素罗 AI 视频流水线 — 总调度入口
-
-用法（命令行跑通）：
-    python main.py "天素罗在草地上被风吹得滚来滚去"
-
-流程（对齐 Zealman H3 工作流的真实能力）：
-    主题 -> 模块1 编剧(Zealman结构化剧本) -> 模块2 组装(剧本+参考图)
-         -> 模块3 上传参考图+提交生成 -> 下载成片
-         -> (可选) 模块4 FFmpeg 后处理
-
-注意：Zealman 工作流是"一次调用生成一整段连续视频"（含多个 [Shot]），
-因此默认单段模式；若后续需要多段拼接，再启用模块 4。
-"""
-
-import sys
+"""Command-line client of the local workbench. Preview by default. Never resubmit after a timeout."""
+import argparse
 import json
+import re
+import sys
+import time
+import uuid
 
-import config
-import module1_编剧 as m1
-import module2_提示词转换 as m2
-import module3_生成 as m3
-import module4_拼接 as m4
+import requests
 
 
-def run_pipeline(theme: str, workflow_path: str = None, ref_images: list = None):
-    config.ensure_dirs()
-    print(f"\n=== 开始生成，主题：{theme} ===\n")
-
-    # 参考图列表
-    if ref_images is None:
-        ref_images = m2.list_ref_images()
-    print(f"[准备] 参考图 {len(ref_images)} 张: {ref_images}")
-
-    # 1. 编剧
-    print("[1/4] 大模型编剧（Zealman 结构化剧本）...")
-    script = m1.generate_script(theme, ref_image_count=len(ref_images))
-    info = m1.parse_script_to_segments(script)
-    script_path = m1.save_script(script)
-    print(f"  剧本已生成：{info['subject_count']} 个角色绑定、{info['shot_count']} 个分镜、约 {info['duration_sec']}s -> {script_path}")
-
-    # 2. 组装
-    print("[2/4] 组装提示词 + 参考图...")
-    batch = m2.build_batch(script, info["duration_sec"], ref_images)
-    print(f"  已组装 {len(batch)} 个生成任务")
-
-    # 3. 生成
-    print("[3/4] 提交生成任务...")
-    if workflow_path is None:
-        workflow_path = f"{config.WORKFLOW_DIR}/captured_workflow_api.json"
+def request(client, url, body=None):
+    r = client.request("GET" if body is None else "POST", url, json=body,
+                       allow_redirects=False, timeout=(5, 30))
     try:
-        wf = m3.load_workflow_template(workflow_path)
-    except FileNotFoundError:
-        print("  ⚠ 未找到 workflow 模板，跳过生成步骤。")
-        print(f"  请确认 {workflow_path} 存在（阶段 A 已从 history 抓取）。")
-        return None
+        data = r.json()
+    except ValueError as e:
+        raise RuntimeError(f"本机工作台返回 HTTP {r.status_code}，请检查启动窗口") from e
+    if r.status_code != 200:
+        raise RuntimeError(str(data.get("detail", r.status_code)))
+    return data
 
-    client = m3.ComfyUIClient()
 
-    # 先上传所有参考图到服务器
-    uploaded = []
-    for local_name in ref_images:
-        local_path = f"{config.REFS_DIR}/{local_name}"
-        uploaded.append(m3.upload_image_to_server(client, local_path))
+def selected(entries, actor, image):
+    if not actor and not image:
+        return []
+    if not actor:
+        raise ValueError("--image 要配合 --character 使用")
+    matches = [c for c in entries if actor in (c["folder"], c["name"])]
+    if len(matches) != 1:
+        raise ValueError("未找到唯一角色，请先在工作台创建角色，或使用唯一文件夹名称")
+    item = matches[0]
+    if image and image not in item["images"]:
+        raise ValueError("请使用角色仓库中已有的图片文件名")
+    if not image and len(item["images"]) > 1:
+        raise ValueError("该角色有多张参考图，请用 --image 选定一张")
+    return [{"kind": "char", "folder": item["folder"], "image": image or next(iter(item["images"]), "")}]
 
-    for item in batch:
-        item["ref_images"] = uploaded
 
-    results = m3.generate_batch(wf, batch, client)
-    shot_paths = [r["path"] for r in results]
-
-    # 4. 后处理（单段模式通常无需拼接，直接交付）
-    print("[4/4] 交付成片...")
-    if len(shot_paths) == 1:
-        final_path = shot_paths[0]
-        print(f"\n=== 完成！成片输出: {final_path} ===\n")
+def execute(args, client):
+    base = f"http://127.0.0.1:{args.port}/api/"
+    if args.job or args.draft:
+        key = args.job or args.draft
+        if not re.fullmatch(r"[0-9a-f]{32}", key):
+            raise ValueError("请求编号应为 32 位小写十六进制")
+        url = base + ("generate/" if args.job else "drafts/") + key
+        if args.resume:
+            request(client, url + "/resume", {})
+        return request(client, url)
+    refs = selected(request(client, base+"characters")["characters"], args.character, args.image)
+    fields = dict(ref_images=refs, aspect_ratio=args.ratio)
+    if not (args.write_only or args.generate):
+        return request(client, base+"prompt/preview", dict(fields, theme=args.theme, script=args.theme))
+    if args.story:
+        fields.update(outline=args.theme, count=args.story, seconds=args.seconds or 5)
     else:
-        final_path = m4.concat_shots(shot_paths)
-        print(f"\n=== 完成！拼接成片: {final_path} ===\n")
-    return final_path
+        fields.update(theme=args.theme, duration_sec=args.seconds or 6)
+    key = args.request_id or uuid.uuid4().hex
+    if not re.fullmatch(r"[0-9a-f]{32}", key):
+        raise ValueError("--request-id 应为 32 位小写十六进制")
+    print(f"请保留编号。断线后用 python main.py --{'job' if args.generate else 'draft'} {key} --port {args.port} 查询",
+          file=sys.stderr, flush=True)
+    if args.generate:
+        fields.update(request_id=key, shutdown_after=True, quality=args.quality)
+        if args.story:
+            fields.update(auto_plan=True, transition="auto")
+        elif args.raw:
+            fields.update(script=args.theme)
+        return request(client, base + ("story/generate" if args.story else "generate"), fields)
+    fields.update(mode="story" if args.story else "single")
+    url = base+"drafts/"+key
+    result = request(client, url, fields)
+    while result["status"] == "writing":
+        time.sleep(2)
+        result = request(client, url)
+    return result
+
+
+def arguments(argv=None):
+    p = argparse.ArgumentParser(description="本机工作台命令行。默认仅预览角色绑定，生成需要明确指定 --generate。")
+    p.add_argument("theme", nargs="?", help="主题或原文")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--character", help="角色仓库名称或文件夹")
+    p.add_argument("--image", help="该角色已有的图片文件名")
+    p.add_argument("--story", type=int, choices=range(2, 7), help="连续故事的段数")
+    p.add_argument("--seconds", type=int, help="单段秒数")
+    p.add_argument("--ratio", choices=["9:16", "16:9", "1:1"], default="9:16")
+    p.add_argument("--quality", choices=["draft", "standard", "high"], default="standard")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--write-only", action="store_true", help="仅编剧，外部模型可能收费")
+    mode.add_argument("--generate", action="store_true", help="提交视频，必要时启动收费资源")
+    mode.add_argument("--job", help="仅查询已有视频任务编号")
+    mode.add_argument("--draft", help="仅查询已有编剧编号")
+    p.add_argument("--resume", action="store_true", help="继续已有任务，可能提交尚未执行的后续段落")
+    p.add_argument("--raw", action="store_true", help="单片按原文生成，跳过编剧")
+    p.add_argument("--request-id", help="指定本次请求编号，供幂等调用")
+    a = p.parse_args(argv)
+    if bool(a.job or a.draft) == bool(a.theme and a.theme.strip()):
+        p.error("请输入主题，或单独指定 --job / --draft")
+    if a.resume and not a.job:
+        p.error("--resume 需要 --job")
+    if a.raw and (a.story or not a.generate):
+        p.error("--raw 仅用于单片 --generate")
+    if a.request_id and not (a.generate or a.write_only):
+        p.error("--request-id 仅用于提交编剧或生成")
+    if a.story and not (a.generate or a.write_only):
+        p.error("--story 需要 --write-only 或 --generate")
+    return a
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print('用法: python main.py "创作主题" [workflow_json路径]')
-        sys.exit(1)
-    theme = sys.argv[1]
-    wf_path = sys.argv[2] if len(sys.argv) > 2 else None
-    run_pipeline(theme, wf_path)
+    try:
+        with requests.Session() as http:
+            http.trust_env = False
+            data = execute(arguments(), http)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        if data.get("status") in ("failed", "paused", "unknown"):
+            sys.exit(2)
+    except requests.RequestException:
+        sys.exit("工作台连接中断。请先确认服务已启动，若有请求编号请用原编号核对，避免重复提交。")
+    except (ValueError, RuntimeError) as exc:
+        sys.exit(str(exc))

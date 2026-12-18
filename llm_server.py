@@ -9,8 +9,11 @@
 启动：/root/miniconda3/bin/python /root/llm_server.py --port 8001
 """
 import argparse
+import os
+from contextlib import asynccontextmanager
 import time
 import uuid
+import threading
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -19,12 +22,22 @@ from pydantic import BaseModel
 from llama_cpp import Llama
 
 # 镜像预置的无审查 8B VL 模型（abliterated，非 thinking 型，软链接已就位，无需下载）
-MODEL_PATH = "/root/ComfyUI/models/LLM/Qwen3-VL-8B-Instruct-abliterated-v2.0.Q4_K_M.gguf"
-MODEL_NAME = "Qwen3-VL-8B-Instruct-abliterated"
+MODEL_PATH = os.environ.get("TSSL_REMOTE_GGUF") or "/root/ComfyUI/models/LLM/Qwen3-VL-8B-Instruct-abliterated-v2.0.Q4_K_M.gguf"
+MODEL_NAME = os.environ.get("TSSL_LLM_MODEL") or "Qwen3-VL-8B-Instruct-abliterated"
 
-app = FastAPI(title="TSSL-LLM", version="0.2.0")
+@asynccontextmanager
+async def lifespan(app):
+    load_model()
+    try:
+        yield
+    finally:
+        _llm.close()
+
+
+app = FastAPI(title="TSSL-LLM", version="0.3.0", lifespan=lifespan)
 
 _llm = None
+_lock = threading.Lock()
 
 
 def load_model():
@@ -33,7 +46,7 @@ def load_model():
     _llm = Llama(
         model_path=MODEL_PATH,
         n_ctx=8192,           # 上下文长度（剧本较长，给足）
-        n_gpu_layers=-1,       # 全部层放 GPU（5090 32G 够 5.3G 模型）
+        n_gpu_layers=0,        # 视频生成占据显存。备用编剧只用 CPU。
         n_threads=8,
         verbose=False,
     )
@@ -47,15 +60,10 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     model: str = MODEL_NAME
-    messages: list
+    messages: list[dict]
     temperature: float = 0.8
     max_tokens: int = 2048
     stream: bool = False
-
-
-@app.on_event("startup")
-def _startup():
-    load_model()
 
 
 @app.get("/v1/models")
@@ -70,6 +78,11 @@ def health():
 
 @app.post("/v1/chat/completions")
 def chat_completions(req: ChatRequest):
+    with _lock:
+        return _complete(req)
+
+
+def _complete(req):
     # llama_cpp 直接吃 OpenAI 格式的 messages
     result = _llm.create_chat_completion(
         messages=req.messages,
@@ -105,6 +118,6 @@ if __name__ == "__main__":
     import uvicorn
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8001)
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1")
     args = ap.parse_args()
     uvicorn.run(app, host=args.host, port=args.port)

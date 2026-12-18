@@ -45,26 +45,6 @@
       "audio_vae": [
         "1313",
         3
-      ],
-      "ref_images.ref_image_0": [
-        "1312",
-        0
-      ],
-      "ref_images.ref_image_1": [
-        "1312",
-        1
-      ],
-      "ref_images.ref_image_2": [
-        "1312",
-        2
-      ],
-      "ref_images.ref_image_3": [
-        "1312",
-        3
-      ],
-      "ref_images.ref_image_4": [
-        "1312",
-        4
       ]
     },
     "class_type": "MiniMaxH3ReferenceToVideo",
@@ -74,7 +54,7 @@
   },
   "142": {
     "inputs": {
-      "seed": 738058121390499
+      "seed": 1
     },
     "class_type": "easy seed",
     "_meta": {
@@ -237,7 +217,7 @@
         0
       ],
       "frame_rate": 24.0,
-      "filename_prefix": "comfyui",
+      "filename_prefix": "Tiansuluo",
       "save_output": true,
       "audio": [
         "121",
@@ -344,16 +324,16 @@
       "audio_trim_seconds": "auto",
       "image_max_side": "auto",
       "video_max_side": "512",
-      "prompt": "subject_definitions:\n<Subject 1> is the 蓝衣女孩 in <Picture 1>, with a fair complexion, refined features, long black hair arranged in an elaborate updo, blue floral hair ornaments with dangling beads, red lipstick, dangling earrings, layered necklaces, and an ornate blue-and-gold sleeveless historical dress with sheer flowing sleeves.\n<Subject 2> is the 黑衣男子 in <Picture 2>, with a pale complexion, sharp features, long black hair tied into a high ponytail, a silver hair ornament, dark eyebrows, a black layered historical robe, wide flowing sleeves, subtle gray embroidered trim, and a decorative belt.\n<Subject 3> is the 红衣女子 in <Picture 3>, with a fair complexion, gentle facial features, long black hair styled half-up with red hair ornaments, dangling earrings, natural makeup, a deep-red embroidered historical robe, wide sleeves, a dark waist belt, and hanging tassel accessories.\n<Subject 4> is the 郊野 in <Picture 4>, featuring a large moss-covered tree trunk, spreading branches, abundant pale-pink blossoms, a sunlit grassy meadow, distant leafy woodland, soft atmospheric haze, and drifting flower petals.\n<Subject 5> is the 庭院 in <Picture 5>, featuring weathered stone arches, carved lattice windows, ochre fabric awnings, climbing vines, lush potted tropical plants, a shallow reflecting pool with lily pads, stone steps, and warm earthy tones.\n\nsummary:\n[reference generation] Create a 10-second cinematic historical-fantasy video in which the blue-clad girl carries the injured black-clad man through a blossom-filled countryside, arrives at an ornate courtyard where the red-clad woman questions them, and the man reveals that he has been struck by an arrow, with graceful tracking cinematography, natural cloth movement, atmospheric depth, and polished high-detail visuals.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - keeps the blue-and-gold historical dress, sheer flowing sleeves, elaborate black updo, blue floral ornaments, fair complexion, and layered jewelry.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - keeps the long black ponytail, silver hair ornament, black layered robe, wide sleeves, gray embroidered trim, pale complexion, and decorative belt.\n<Subject 3> (appears in [Shot 2], [Shot 3]): fully_preserved - keeps the deep-red embroidered robe, long black half-up hairstyle, red hair ornaments, wide sleeves, dark waist belt, dangling earrings, and fair complexion.\n<Subject 4> (appears in [Shot 1]): fully_preserved - keeps the moss-covered tree, pink blossoms, sunlit meadow, distant woodland, soft haze, and drifting petals.\n<Subject 5> (appears in [Shot 2], [Shot 3]): fully_preserved - keeps the stone arches, lattice windows, ochre awnings, climbing vines, lush plants, reflecting pool, lily pads, and stone steps.\n\ndetailed_description:\nA polished cinematic historical-fantasy sequence with soft natural light, elegant period-costume detail, warm color grading, atmospheric depth, and fluid camera movement. The visual language combines a gentle tracking shot with restrained close-ups, preserving clear spatial continuity and believable fabric and body motion.\n[Shot 1] <Subject 1> carries <Subject 2> on her back along a flower-strewn path in <Subject 4>, framed in a medium-wide tracking shot beneath the flowering tree. <Subject 2>'s black robes hang heavily over her shoulders while her translucent blue sleeves and his long ponytail sway with each step; petals drift through the sunbeams. Footsteps press into the grass, fabric brushes against fabric, and after a brief breath and a determined glance toward the distant path, <Subject 1> (S1) says, <d>[Chinese] 师兄，马上就到了，坚持下</d>.\n[Shot 2] At 00:03.300, match on action from <Subject 1>'s forward step into the stone courtyard of <Subject 5>; <Subject 3> sits beside the reflecting pool in the middle ground as the pair enters behind her. The camera pans from the rippling water and falling petals to <Subject 3>'s face, allowing a brief pause as she turns and studies them. Water trickles, footsteps stop on the stone, and sleeves settle before <Subject 3> (S2) says, <d>[Chinese] 你们这是？</d>.\n[Shot 3] At 00:06.700, use an eyeline match from <Subject 3> to a three-person composition: <Subject 1> lowers <Subject 2> carefully while facing <Subject 3> across the courtyard pool. The camera pushes in slowly as <Subject 2> steadies himself, one hand tightening against his robe, with a subtle indication of an arrow injury beneath the black garments. A short breath, cloth movement, and the faint splash of disturbed water create a visual and physical buffer before <Subject 2> (S3) says, <d>[Chinese] 师姐我中箭了</d>.\n\noverall_soundscape:\nSoft countryside wind through flowering branches, drifting petals brushing leaves, measured footsteps through grass, layered robes and sheer sleeves rustling, the weight of a carried body shifting against fabric, stone footsteps in the courtyard, gentle water trickling, faint ripples in the reflecting pool, a restrained breath of pain, and subtle garment movement as the injured man steadies himself.\n\nnon_diegetic_music:\nA restrained historical-fantasy score with delicate bamboo flute, sparse guqin plucks, low sustained strings, and soft frame-drum pulses; it begins airy and pastoral, gains quiet urgency during the journey, then narrows into a suspended chord beneath the courtyard revelation.",
-      "seconds": 10,
-      "aspect_ratio": "16:9 (Widescreen)",
-      "megapixels": 0.98,
+      "prompt": "",
+      "seconds": 6,
+      "aspect_ratio": "9:16 (Portrait Widescreen)",
+      "megapixels": 0.59,
       "multiple": 32,
-      "ref_image_0": "Untitled(3).jpg",
-      "ref_image_1": "Untitled(1).jpg",
-      "ref_image_2": "Untitled(4).jpg",
-      "ref_image_3": "ai008.png",
-      "ref_image_4": "elie-paquiet-04-beauty_2463f50c009a.jpg",
+      "ref_image_0": "",
+      "ref_image_1": "",
+      "ref_image_2": "",
+      "ref_image_3": "",
+      "ref_image_4": "",
       "ref_image_5": "",
       "ref_image_6": "",
       "ref_image_7": "",

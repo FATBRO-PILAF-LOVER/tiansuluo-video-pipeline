@@ -1,143 +1,194 @@
-# -*- coding: utf-8 -*-
-"""模块 1：LLM 编剧 — 根据主题生成 Zealman H3 结构化视频剧本
-
-经过阶段 A 联调，确认了真实工作流（ZealmanH3PickReferenceMedia）的提示词
-不是简单的分镜 JSON，而是一段结构化剧本，包含以下段落：
-  subject_definitions  —— 角色/场景 ↔ 参考图绑定 + 详细外貌描述
-  summary              —— 一句话概括整段视频
-  retention_analysis   —— 逐角色一致性保持分析（一致性核心）
-  detailed_description —— [Shot N] 分镜，带时间戳、台词 <d>[Chinese]...</d>
-  overall_soundscape   —— 环境音描述
-  non_diegetic_music   —— 配乐描述
-
-本模块让 LLM 直接产出这个 Zealman 格式（结构化文本比 JSON 更自然，
-且"角色↔图片绑定"天然支持多图一致性）。
-"""
-
+"""Turn a theme into one film plan. Expand each beat to a standalone H3 prompt."""
 import json
 import re
 import time
-from openai import OpenAI
+from pathlib import Path
 
+import cast
 import config
+import writer
 
 
-_FORMAT = f"""为 MiniMax H3 撰写可独立生成的 Zealman 视频剧本。
-主角 {config.CHARACTER_NAME}。{config.CHARACTER_ANCHOR}
-{config.CONSISTENCY_EMPHASIS}
-{config.CONTENT_REDLINE}
-使用下列六个英文标题，画面描述用英文，台词按用户要求。每段时间从零开始。
+def _object(fields):
+    return {"type": "object", "properties": fields, "required": list(fields),
+            "additionalProperties": False}
 
-subject_definitions:
-按 <Subject 1> 等编号描述主体。只按实际参考图顺序绑定 <Picture N>，区分角色、道具和环境。不要假设不同图片都是同一角色。
+
+def _schema(count):
+    text = {"type": "string"}
+    shot = _object(dict.fromkeys(("summary", "action", "camera", "end_frame", "sound"), text))
+    return _object({"title": text, "setting": text, "motif": text, "start_frame": text,
+                    "segments": {"type": "array", "items": shot,
+                                 "minItems": count, "maxItems": count}})
+
+
+def _clean_text(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"编剧没有返回有效的 {field}")
+    value = re.sub(r"\{\d+\}", "", value)
+    value = re.sub(r"(?<!<)\bSubject\s+(\d+)\b(?!>)", r"<Subject \1>", value, flags=re.I)
+    if not value.strip() and field == "start_frame":
+        return "Start on the subject in its natural surroundings."
+    if not value.strip():
+        raise ValueError(f"请补充 {field} 的实际内容")
+    return " ".join(value.split())
+
+
+def _parse_plan(raw, count):
+    try:
+        obj = json.loads(raw[raw.index("{"):raw.rindex("}")+1])
+    except (ValueError, TypeError) as exc:
+        raise ValueError("编剧没有返回完整的分镜 JSON，可简化主题再试") from exc
+    if not isinstance(obj, dict) or not isinstance(obj.get("segments"), list) or len(obj["segments"]) != count:
+        raise ValueError(f"编剧分段数量不正确，应为 {count} 段")
+    for field in ("title", "setting", "motif", "start_frame"):
+        obj[field] = _clean_text(obj.get(field), field)
+    actions = set()
+    for beat in obj["segments"]:
+        if not isinstance(beat, dict):
+            raise ValueError("分镜内容格式错误")
+        for field in ("summary", "action", "camera", "end_frame", "sound"):
+            beat[field] = _clean_text(beat.get(field), field)
+        action = beat["action"].casefold()
+        if action in actions:
+            raise ValueError("编剧生成了重复的分镜，已停止提交")
+        actions.add(action)
+    return obj
+
+
+_DIRECTOR = """You direct short original films with visually distinct, causal beats. Output a single valid JSON object only.
+The user supplies a theme, a cast and a timeline. Preserve the cast exactly. The same character may appear at several angles on one reference sheet. Show one copy per character. Respect the physical limits in the description.
+Plan the whole arc BEFORE writing the shots. Each segment must advance the plot with a new visible event. Reserve the biggest action for the assigned climax, then show its consequence. Never resolve the story early. Never pad time by repeating a reaction. Follow the specified sequence.
+Write only title and summary in simplified Chinese. All visual instructions in concise English.
+Fields: title, setting (static location, style, light and colors only), motif (describe only object appearance, material and relative size, never a fixed position), start_frame (composition immediately BEFORE the first action), segments (an array in order).
+Each segment must have summary (one sentence in Chinese), action (one continuous clear action with cause and effect, 25–50 English words), camera (a shot size and one natural movement), end_frame (exact visible positions of subject and object needed for the next shot), sound (synced sound effects).
+Use <Subject 1> etc for referenced subjects in the English fields. Use the exact supplied name in Chinese summaries. No direct Picture tags. No scene titles, frame borders or subtitles. Honor requested speech and language. Otherwise no dialogue. Each clip begins exactly where the previous clip ended. Write actions as successive changes in position, scale, direction or light. One key action per clip. If an object changes size or position, the end_frame must show its new state and the next clip must respect this. End by showing the final result already achieved in a wider composition. Avoid conflicting camera directions."""
+
+
+def _arc(count):
+    if count == 1:
+        return ["One complete action, visible reaction and a natural ending."]
+    if count == 2:
+        return ["Setup and discovery, still unresolved.", "Take action, resolve and show the consequence."]
+    return (["Reveal the setting and goal. Discovery only, no solution yet."]
+            + ["A distinct new attempt or obstacle. The goal is still out of reach." for _ in range(count-3)]
+            + ["Climax: execute the decisive physical action here for the first time.",
+               "Payoff: reveal the transformed situation and a warm final reaction. No reset."])
+
+
+def _is_default_subject(row):
+    name = re.escape(config.CHARACTER_NAME)
+    return bool(re.match(rf"^<Subject \d+> is {name}(?: in <Picture \d+>)?\.", row))
+
+
+def _align_actions(plan, definitions):
+    """Apply explicit per-character substitutions to the writer's draft only, never user edits."""
+    people = [line for line in definitions if " is the location in " not in line]
+    changes = []
+    if len(people) == 1 and _is_default_subject(people[0]):
+        for i, beat in enumerate(plan["segments"], 1):
+            for field in ("summary", "action", "end_frame", "camera"):
+                for old, new in config.ACTION_REPLACEMENTS.items():
+                    if old and old in beat[field]:
+                        beat[field] = beat[field].replace(old, new)
+                        changes.append(f"第 {i} 段将「{old}」调整为「{new}」")
+    return changes
+
+
+def _draft(theme, entries, count, seconds, ratio, instance_uuid):
+    rows = cast.definitions(entries, theme)
+    system = _DIRECTOR
+    if any(_is_default_subject(row) for row in rows):
+        system += "\n" + config.CONTENT_REDLINE + "\n" + config.CHARACTER_NAME + " " + config.ACTION_GUIDE
+    user = json.dumps({
+        "story_idea": theme,
+        "cast_and_location": rows,
+        "timeline": {str(i): task for i, task in enumerate(_arc(count), 1)},
+        "delivery": f"{count} clips, {seconds}s each, {ratio}. Chinese titles and summaries. All other fields in English.",
+    }, ensure_ascii=False)
+    raw = writer.complete(system, user, instance_uuid=instance_uuid, schema=_schema(count))
+    plan = _parse_plan(raw, count)
+    fixes = _align_actions(plan, rows)
+    return {**_render(plan, rows, seconds, ratio), "adjustments": fixes}
+
+
+def _render(plan, definitions, seconds, ratio):
+    start = plan["start_frame"]
+    segments = []
+    settings = plan["setting"]
+    cast_block = "\n".join(definitions) or "Use only the subjects in the action."
+    retention = "\n".join(
+        row.split(">")[0] + "> (appears in [Shot 1]): fully_preserved - preserve the defined features, materials and colors."
+        for row in definitions if row.startswith("<Subject "))
+    for i, beat in enumerate(plan["segments"], 1):
+        end = beat["end_frame"]
+        # Later beats describe the object's new position and apparent size. Repeating its
+        # initial scale here made distant objects jump back into the foreground.
+        context = (settings + " " + plan["motif"]) if i == 1 else settings
+        script = f"""subject_definitions:
+{cast_block}
+
 summary:
-[reference generation] Create a N-second cinematic video ... 用实际秒数和一句话概述。
+[reference generation] Create a {seconds}-second cinematic video, {ratio}. {beat['summary']}
+
 retention_analysis:
-按主体列出出现的 [Shot N] 和 fully_preserved 特征。
+{retention}\nPreserve character proportions, face, colors and materials. Follow the changing distance and scale in the action. Show only the actual scene, with no text, no duplicate subjects or turnarounds.
+
 detailed_description:
-写明风格，[Shot 1] 起按时间顺序描述动作、运镜和转场，标时间如 At 00:03.300。中文对白用 <d>[Chinese] 台词</d>。
+{context}
+[Shot 1] {beat['camera']} Opening composition: {start} {beat['action']} Final composition: {end}
+
 overall_soundscape:
-环境音与音效。
+{beat['sound']}
+
 non_diegetic_music:
-配乐或无配乐。
-"""
-SYSTEM_PROMPT = _FORMAT + f"只输出一份纯文本剧本，{config.TOTAL_DURATION_MIN}–{config.TOTAL_DURATION_MAX} 秒，2–5 个镜头。"
-STORY_SYSTEM_PROMPT = _FORMAT + f"""
-按情节拆成 {config.STORY_SEGMENT_MIN}–{config.STORY_SEGMENT_MAX} 段，场景、动作和角色跨段衔接。
-每段 {config.STORY_SEGMENT_DURATION_MIN}–{config.STORY_SEGMENT_DURATION_MAX} 秒，总计最多 {config.STORY_TOTAL_DURATION_MAX} 秒。
-只输出 JSON 对象，含 story_title、total_segments、segments。segments 按时间排序，
-每项包含 id（从 1 开始）、duration_sec（整数）、summary（中文一句话）和 prompt（上述完整六段剧本，换行用 \\n 转义）。
-"""
+None, natural synchronous sound only."""
+        segments.append({"id": i, "duration_sec": seconds, "summary": beat["summary"],
+                         "opening": start, "ending": end, "prompt": script})
+        start = end
+    return {"story_title": plan["title"], "total_segments": len(segments),
+            "setting": plan["setting"], "motif": plan["motif"], "segments": segments}
 
 
-def _reference_hint(count, kinds=None):
-    if not count:
-        return "无参考图，用文字定义主体，不写任何图片编号。"
-    if kinds:
-        return "按以下顺序绑定，具体对象以用户描述为准：" + "，".join(
-            f"<Picture {i}> {'环境' if k == 'env' else '角色或道具'}"
-            for i, k in enumerate(kinds, 1))
-    return f"共 {count} 张图，只能按顺序从 <Picture 1> 绑定到 <Picture {count}>。"
+def generate_script(theme, ref_image_count=0, *, kinds=None, instance_uuid=None,
+                    duration=None, entries=None, ratio="9:16"):
+    if entries is None:
+        entries = cast.for_count(ref_image_count, kinds)
+    duration = duration or config.TOTAL_DURATION_MIN
+    if not 1 <= duration <= config.TOTAL_DURATION_MAX:
+        raise ValueError(f"单片时长必须在 1–{config.TOTAL_DURATION_MAX} 秒间")
+    result = _draft(theme, entries, 1, duration, ratio, instance_uuid)
+    return result["segments"][0]["prompt"]
 
 
-def _complete(system, user, instance_uuid):
-    import httpx
-    url = config.LLM_BASE_URL
-    if not url:
-        import llm_tunnel
-        url = llm_tunnel.ensure_tunnel(instance_uuid=instance_uuid)
-    with OpenAI(base_url=url, api_key=config.LLM_API_KEY, timeout=600, max_retries=0,
-                http_client=httpx.Client(trust_env=bool(config.LLM_BASE_URL), timeout=600)) as client:
-        resp = client.chat.completions.create(
-            model=config.LLM_MODEL,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-            temperature=0.8,
-        )
-    text = (resp.choices[0].message.content or "").strip()
-    if not text or resp.choices[0].finish_reason == "length":
-        raise ValueError("编剧结果为空或被截断，请缩短输入后重试")
-    return text
+def generate_story_segments(outline, ref_image_count=0, *, kinds=None, instance_uuid=None,
+                            entries=None, count=3, seconds=6, ratio="9:16"):
+    if entries is None:
+        entries = cast.for_count(ref_image_count, kinds)
+    if not config.STORY_SEGMENT_MIN <= count <= config.STORY_SEGMENT_MAX:
+        raise ValueError("故事需要 2–6 段")
+    if not config.STORY_SEGMENT_DURATION_MIN <= seconds <= config.STORY_SEGMENT_DURATION_MAX:
+        raise ValueError("每段需要 4–10 秒")
+    if count * seconds > config.STORY_TOTAL_DURATION_MAX:
+        raise ValueError("故事总时长不能超过 48 秒")
+    result = _draft(outline, entries, count, seconds, ratio, instance_uuid)
+    validate_segments(result["segments"])
+    return result
 
 
-def generate_script(theme, ref_image_count=0, *, kinds=None, instance_uuid=None, duration=None):
-    hint = _reference_hint(ref_image_count, kinds)
-    duration_hint = f"\n全片时长 {duration} 秒。" if duration else ""
-    return _complete(SYSTEM_PROMPT, f"创作主题：{theme}\n{hint}{duration_hint}", instance_uuid)
-
-
-def parse_script_to_segments(script: str) -> dict:
-    """把剧本全文解析成结构化 dict（供调度层使用）。
-
-    返回：
-    {
-      "script": 完整剧本文本（直接交给 Zealman 节点）,
-      "duration_sec": 从 summary 估算的总时长（若无法解析则用配置默认）,
-      "subject_count": 参考图绑定数量,
-      "shot_count": [Shot] 分镜数,
-    }
-    """
-    # 估算时长：匹配 "N-second"
-    dur = config.TOTAL_DURATION_MIN
+def parse_script_to_segments(script):
     m = re.search(r"(\d+)\s*-?\s*second", script, re.I)
-    if m:
-        dur = max(config.TOTAL_DURATION_MIN,
-                  min(config.TOTAL_DURATION_MAX, int(m.group(1))))
-
-    # 统计 subject 数量（只在 subject_definitions 段落里，避免 retention 重复计数）
-    subject_count = 0
-    m_subject = re.search(r"subject_definitions:(.*?)(?:\n\n|\nsummary:)", script, re.DOTALL | re.I)
-    if m_subject:
-        subject_count = len(re.findall(r"<Subject\s+\d+>", m_subject.group(1)))
-
-    # 统计 shot 数量（只在 detailed_description 段落里）
-    shot_count = 0
-    m_shot = re.search(r"detailed_description:(.*?)(?:\n\noverall_soundscape:|\Z)", script, re.DOTALL | re.I)
-    if m_shot:
-        shot_count = len(re.findall(r"\[Shot\s+\d+\]", m_shot.group(1)))
-
-    return {
-        "script": script,
-        "duration_sec": dur,
-        "subject_count": subject_count,
-        "shot_count": shot_count,
-    }
+    duration = min(config.TOTAL_DURATION_MAX, max(1, int(m[1]))) if m else config.TOTAL_DURATION_MIN
+    return {"script": script, "duration_sec": duration,
+            "subject_count": len(set(re.findall(r"<Subject\s+(\d+)>", script))),
+            "shot_count": len(set(re.findall(r"\[Shot\s+(\d+)\]", script)))}
 
 
-def save_script(script: str, path=None) -> str:
-    """把剧本存为 .txt，返回路径。"""
+def save_script(script, path=None):
     if path is None:
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        path = f"{config.PROMPTS_DIR}/script_{ts}.txt"
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(script)
-    return path
-
-
-# ============ 故事模式：大纲 → 拆段 ============
-
-def generate_story_segments(outline, ref_image_count=0, *, kinds=None, instance_uuid=None):
-    hint = _reference_hint(ref_image_count, kinds)
-    return _parse_story_json(_complete(STORY_SYSTEM_PROMPT, f"故事大纲：{outline}\n{hint}", instance_uuid))
+        path = Path(config.PROMPTS_DIR) / f"script_{time.time_ns()}.txt"
+    Path(path).write_text(script, encoding="utf8")
+    return str(path)
 
 
 def validate_segments(segments):
@@ -155,45 +206,18 @@ def validate_segments(segments):
         raise ValueError(f"故事共 {total} 秒，超过 {config.STORY_TOTAL_DURATION_MAX} 秒上限")
 
 
-def _parse_story_json(content: str) -> dict:
-    """把 LLM 返回的内容解析成故事分段 dict，容错处理 markdown 代码块等杂质。"""
-    # 去掉可能的 markdown 代码块包裹
-    text = content.strip()
-    if text.startswith("```"):
-        # 去掉首行 ```json 和末尾 ```
-        lines = text.split("\n")
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
-
-    # 尝试直接解析
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        # 尝试提取第一个 { 到最后一个 } 之间的内容
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end == -1 or end <= start:
-            raise ValueError(f"LLM 返回内容不是有效 JSON：{content[:200]}")
-        data = json.loads(text[start:end + 1])
-
-    segments = data.get("segments", [])
-    if not segments:
-        raise ValueError("LLM 未返回任何分段（segments 为空）")
-
-    validate_segments(segments)
-    total = len(segments)
-    normalized = [dict(seg, id=i, summary=str(seg.get("summary") or ""))
-                  for i, seg in enumerate(segments, 1)]
-    return {
-        "story_title": data.get("story_title") or "未命名故事",
-        "total_segments": total,
-        "segments": normalized,
-    }
-
-
-if __name__ == "__main__":
-    s = generate_script("天素罗在草地上被一阵风吹得滚来滚去", ref_image_count=3)
-    print(s)
+def attach_start_frame(script, number):
+    """Use the previous clip's actual final image as an additional composition reference."""
+    label = f"<Picture {number}>"
+    anchor = f"{label} is the first frame of [Shot 1] and shows the exact scene at the preceding cut."
+    if "subject_definitions:" in script:
+        script = script.replace("subject_definitions:", f"subject_definitions:\n{anchor}", 1)
+    else:
+        script = f"subject_definitions:\n{anchor}\n\n" + script
+    if "retention_analysis:" in script:
+        script = script.replace("retention_analysis:",
+            f"retention_analysis:\n{label} ([Shot 1] first frame): fully_preserved - continue the pose, scale, background and lighting.", 1)
+    start = f"The shot begins from {label}. Continue forward in time without replaying the preceding action."
+    if "detailed_description:" in script:
+        return script.replace("detailed_description:", f"detailed_description:\n{start}", 1)
+    return script + "\n" + start

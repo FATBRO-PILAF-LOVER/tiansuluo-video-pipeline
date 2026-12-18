@@ -3,7 +3,7 @@
 
 做法：
 1. 先统一所有片段规格（分辨率、帧率、编码），避免拼接花屏/报错。
-2. 用 concat demuxer 按 shot_id 顺序拼接。
+2. 分别对齐视频帧和音频采样数，使用 concat 滤镜一次编码。
 """
 
 import os
@@ -35,44 +35,130 @@ def _run(cmd: list, cwd=None):
     return r
 
 
-def _streams(ffmpeg, path):
-    result = subprocess.run([ffmpeg, "-hide_banner", "-i", path], capture_output=True,
+def inspect_clip(path):
+    """Check the entire video stream without requiring a separate ffprobe install."""
+    ff = _ffmpeg_path()
+    result = subprocess.run([ff, "-nostdin", "-hide_banner", "-xerror", "-i", str(path),
+                             "-map", "0:v:0", "-map", "0:a:0?", "-progress", "pipe:1",
+                             "-nostats", "-f", "null", "-"], capture_output=True,
                             encoding="utf-8", errors="replace")
     size = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", result.stderr)
-    if not size:
-        raise ValueError("无法读取分段的视频轨")
-    return int(size[1]), int(size[2]), "Audio:" in result.stderr
+    frames = re.findall(r"(?m)^frame=\s*(\d+)", result.stdout)
+    fps = re.search(r"Video:.*?([\d.]+) fps", result.stderr)
+    times = re.findall(r"out_time_us=(\d+)", result.stdout)
+    if result.returncode or not size or not frames or not times or not int(frames[-1]):
+        raise ValueError("视频缺少可解码画面或未下载完整，请按原任务编号重新取回")
+    return {"width": int(size[1]), "height": int(size[2]), "frames": int(frames[-1]),
+            "seconds": round(int(times[-1])/1_000_000, 3), "fps": float(fps[1]) if fps else 0,
+            "audio": "Audio:" in result.stderr, "bytes": os.path.getsize(path)}
 
 
-def concat_shots(shot_paths, output_path=None, fps=24, width=None, height=None):
-    """默认沿用第一段的尺寸，为没有音轨的片段补静音。"""
+def matches_aspect(info, ratio):
+    x, y = map(int, ratio.split(":"))
+    return abs(info["width"] * y / (info["height"] * x) - 1) < .045
+
+
+AUDIO_FORMATS = {".wav": "wav", ".mp3": "mp3", ".flac": "flac", ".m4a": "mov"}
+
+
+def replace_audio(source, track, output_path):
+    """Create a separate edition, copying video packets and matching the audio to the cut."""
+    fmt = AUDIO_FORMATS.get(os.path.splitext(track)[1].lower())
+    if not fmt or os.path.exists(output_path):
+        raise ValueError("请选择支持的本地音频和新的输出文件")
+    before = inspect_clip(source)
+    length = before["frames"] / before["fps"] if before["fps"] else before["seconds"]
+    samples = round(length * 48000)
+    if samples <= 0:
+        raise ValueError("原片时长无效")
+    filters = (f"aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end_sample={samples},"
+               f"asetpts=N/SR/TB,afade=t=out:ss={max(0, samples-4800)}:ns=4800")
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(output_path))) as tmp:
+        target = os.path.join(tmp, "scored.mp4")
+        # Force a known local demuxer. Never let an uploaded playlist select remote inputs.
+        args = [_ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+                "-protocol_whitelist", "file", "-i", os.fspath(source),
+                "-protocol_whitelist", "file", "-f", fmt, "-i", os.fspath(track),
+                "-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
+                "-c:v", "copy", "-af", filters, "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart", target]
+        try:
+            subprocess.run(args, check=True, capture_output=True, timeout=120)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("无法读取音轨，请先导出为 WAV、MP3、M4A 或 FLAC") from exc
+        after = inspect_clip(target)
+        if (not after["audio"] or abs(after["seconds"] - length) > .1
+                or any(before[k] != after[k] for k in ("width", "height", "frames"))):
+            raise ValueError("配乐版与原片时长或画面不符，已保留原片")
+        os.replace(target, output_path)
+        return after
+
+
+def end_frame(path):
+    """Extract the last decodable frame, without changing the source clip."""
+    base = os.path.splitext(path)[0] + "_end"
+    result = base + ".png"
+    tmp = base + ".tmp.png"
+    _run([_ffmpeg_path(), "-y", "-nostdin", "-sseof", "-0.5", "-i", path,
+          "-map", "0:v:0", "-an", "-update", "1", tmp])
+    if not os.path.isfile(tmp) or not os.path.getsize(tmp):
+        raise RuntimeError("无法提取上一段的尾帧")
+    os.replace(tmp, result)
+    return result
+
+
+def delivery_size(width, height, ratio=None):
+    """Return an exact even-pixel canvas inside the first source; never stretch footage."""
+    if not ratio:
+        return width - width % 2, height - height % 2
+    if ratio not in ("9:16", "16:9", "1:1"):
+        raise ValueError("画幅无效")
+    x, y = map(int, ratio.split(":"))
+    multiple = min(width // x, height // y) // 2 * 2
+    if not multiple:
+        raise ValueError("画面过小，无法适配目标画幅")
+    return x * multiple, y * multiple
+
+
+def concat_shots(shot_paths, output_path=None, fps=24, width=None, height=None, *, ratio=None, clips=None):
+    """One encode, separate frame/sample timelines. Normalise only the delivery copy."""
     ffmpeg = _ffmpeg_path()
     if not shot_paths:
         raise ValueError("没有可拼接的片段")
+    clips = clips or [inspect_clip(p) for p in shot_paths]
+    if len(clips) != len(shot_paths):
+        raise ValueError("分段信息不匹配")
     if output_path is None:
         output_path = f"{config.FINAL_DIR}/成片_{time.time_ns()}.mp4"
-    with tempfile.TemporaryDirectory(dir=config.OUTPUTS_DIR) as tmp:
-        names = []
-        for i, path in enumerate(shot_paths):
-            w, h, audio = _streams(ffmpeg, path)
-            width, height = width or w, height or h
-            inputs = ["-i", path]
-            if not audio:
-                inputs += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
-            name = f"part{i}.mp4"
-            _run([ffmpeg, "-nostdin", *inputs, "-map", "0:v:0", "-map", "0:a:0" if audio else "1:a:0",
-                  "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1",
-                  "-r", str(fps), "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                  "-c:a", "aac", "-ar", "48000", "-ac", "2", "-af", "apad", "-shortest",
-                  os.path.join(tmp, name)])
-            names.append(name)
-        manifest = os.path.join(tmp, "files.txt")
-        with open(manifest, "w", encoding="utf8") as f:
-            for name in names:
-                f.write(f"file '{name}'\n")
-        _run([ffmpeg, "-y", "-f", "concat", "-i", "files.txt", "-c", "copy", "-movflags",
-              "+faststart", os.path.abspath(output_path)], cwd=tmp)
+    width, height = delivery_size(width or clips[0]["width"], height or clips[0]["height"], ratio)
+    fps, rate = int(fps), 48000
+    inputs, filters = [], []
+    for i, (path, info) in enumerate(zip(shot_paths, clips)):
+        inputs += ["-threads", "2", "-i", os.fspath(path)]
+        # H3 rounds to multiples of 32. Crop slight excess; letterbox larger differences.
+        delta = abs(info["width"] * height / (info["height"] * width) - 1)
+        fit = (f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+               f"crop={width}:{height}" if delta < .05 else
+               f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+               f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
+        frames = max(1, round(fps * (info["frames"] / info["fps"] if info["fps"] else info["seconds"])))
+        samples = round(frames * rate / fps)
+        filters.append(f"[{i}:v:0]setpts=PTS-STARTPTS,fps={fps},{fit},setsar=1,format=yuv420p,"
+                       f"tpad=stop=1:stop_mode=clone,trim=end_frame={frames},setpts=N/({fps}*TB)[v{i}]")
+        source = f"[{i}:a:0]aresample={rate}" if info["audio"] else f"anullsrc=r={rate}:cl=stereo"
+        filters.append(f"{source},aformat=channel_layouts=stereo,apad,atrim=end_sample={samples},"
+                       f"asetpts=N/SR/TB,afade=t=in:ns=288,afade=t=out:ss={max(0,samples-288)}:ns=288[a{i}]")
+    n = len(clips)
+    filters += ["".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]",
+                "".join(f"[a{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]"]
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(output_path))) as tmp:
+        target = os.path.join(tmp, "joined.mp4")
+        _run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", *inputs,
+              "-filter_complex_threads", "2", "-filter_complex", ";".join(filters),
+              "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "16",
+              "-preset", "veryfast", "-threads", "4", "-pix_fmt", "yuv420p",
+              "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", target])
+        os.replace(target, output_path)
     return output_path
 
 

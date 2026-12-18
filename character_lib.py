@@ -2,7 +2,7 @@
 """角色仓库 — 本地文件夹存储的角色管理模块
 
 存储结构（每个角色一个子文件夹）：
-  E:\天素罗\视频流水线\角色仓库\
+  角色仓库/
   ├── 天素罗\
   │   ├── 图1.png
   │   ├── 图2.png
@@ -17,7 +17,8 @@
 import os
 import json
 import shutil
-import time
+from pathlib import Path
+import uuid
 
 import config
 
@@ -29,38 +30,61 @@ def _safe_name(name: str) -> str:
     return name.strip() or "未命名角色"
 
 
-def list_characters() -> list:
-    """列出所有角色，返回 [{name, description, images: [文件名], image_count}]。"""
-    if not os.path.isdir(config.CHARACTER_LIB_DIR):
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+
+def _reserved(folder):
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(folder)
+    return os.name == "nt" and Path(folder).is_reserved()
+
+
+def folder_path(folder, *, exists=True):
+    root = Path(config.CHARACTER_LIB_DIR).resolve()
+    if (not folder or folder != _safe_name(folder) or folder.strip(" .") != folder
+            or "\x00" in folder or Path(folder).name != folder or _reserved(folder)):
+        raise ValueError("角色文件夹名称无效")
+    path = root / folder
+    if path.is_symlink() or path.resolve().parent != root or path.resolve().name != folder:
+        raise ValueError("角色文件夹超出仓库范围")
+    if exists and not path.is_dir():
+        raise ValueError("角色不存在")
+    return path
+
+
+def get_character(folder):
+    path = folder_path(folder)
+    info_path = path/"info.json"
+    if info_path.is_symlink():
+        raise ValueError("角色描述文件无效")
+    info = {}
+    if info_path.is_file():
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(info, dict) or not all(
+                isinstance(info.get(k, ""), str) for k in ("name", "description")
+            ):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError(f"请检查仓库 {folder} 的 info.json") from exc
+    images = sorted(p.name for p in path.iterdir() if p.suffix.lower() in IMAGE_EXTS
+                    and p.is_file() and not p.is_symlink())
+    return {"name": info.get("name") or folder, "description": info.get("description", ""),
+            "folder": folder, "images": images, "image_count": len(images)}
+
+
+def list_characters():
+    root = Path(config.CHARACTER_LIB_DIR)
+    if not root.is_dir():
         return []
-    result = []
-    for folder in sorted(os.listdir(config.CHARACTER_LIB_DIR)):
-        full = os.path.join(config.CHARACTER_LIB_DIR, folder)
-        if not os.path.isdir(full):
-            continue
-        info = {}
-        info_path = os.path.join(full, "info.json")
-        if os.path.exists(info_path):
+    characters = []
+    for p in sorted(root.iterdir()):
+        if p.is_dir() and not p.is_symlink():
             try:
-                with open(info_path, encoding="utf-8") as f:
-                    info = json.load(f)
-            except Exception:
-                info = {}
-        images = _list_images(full)
-        result.append({
-            "name": info.get("name", folder),
-            "folder": folder,
-            "description": info.get("description", ""),
-            "images": images,
-            "image_count": len(images),
-        })
-    return result
-
-
-def _list_images(folder: str) -> list:
-    exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-    return sorted([f for f in os.listdir(folder)
-                   if f.lower().endswith(exts) and f.lower() != "info.json"])
+                characters.append(get_character(p.name))
+            except ValueError:
+                continue
+    return characters
 
 
 def create_character(name: str, description: str = "") -> dict:
@@ -69,71 +93,43 @@ def create_character(name: str, description: str = "") -> dict:
     if not name:
         raise ValueError("角色名不能为空")
     folder = _safe_name(name)
-    full = os.path.join(config.CHARACTER_LIB_DIR, folder)
+    full = folder_path(folder, exists=False)
     if os.path.exists(full):
         raise ValueError(f"角色「{name}」已存在")
-    os.makedirs(full, exist_ok=True)
+    os.makedirs(full, exist_ok=False)
     _write_info(full, name, description)
     return {"name": name, "folder": folder, "description": description,
             "images": [], "image_count": 0}
 
 
-def _write_info(folder: str, name: str, description: str):
-    with open(os.path.join(folder, "info.json"), "w", encoding="utf-8") as f:
-        json.dump({"name": name, "description": description}, f, ensure_ascii=False, indent=2)
+def _write_info(folder, name, description):
+    path = Path(folder)
+    new = path / f"info-{uuid.uuid4().hex}.tmp"
+    new.write_text(json.dumps({"name": name, "description": description},
+                               ensure_ascii=False, indent=2), encoding="utf8")
+    new.replace(path / "info.json")
 
 
 def update_character(folder: str, name: str = None, description: str = None) -> dict:
-    """更新角色名/描述。folder 是子文件夹名（稳定标识）。"""
-    full = os.path.join(config.CHARACTER_LIB_DIR, folder)
-    if not os.path.isdir(full):
-        raise ValueError("角色不存在")
-    info_path = os.path.join(full, "info.json")
-    info = {}
-    if os.path.exists(info_path):
-        try:
-            with open(info_path, encoding="utf-8") as f:
-                info = json.load(f)
-        except Exception:
-            info = {}
-    new_name = (name or info.get("name", folder)).strip()
-    new_desc = description if description is not None else info.get("description", "")
-    _write_info(full, new_name, new_desc)
-    return {"name": new_name, "folder": folder, "description": new_desc}
+    before = get_character(folder)
+    new_name = (name if name is not None else before["name"]).strip()
+    new_desc = description if description is not None else before["description"]
+    if not new_name:
+        raise ValueError("角色名不能为空")
+    _write_info(folder_path(folder), new_name, new_desc)
+    return get_character(folder)
 
 
 def delete_character(folder: str):
     """删除角色（整个子文件夹）。"""
-    full = os.path.join(config.CHARACTER_LIB_DIR, folder)
-    if not os.path.isdir(full):
-        raise ValueError("角色不存在")
-    shutil.rmtree(full)
-
-
-def add_image(folder: str, filename: str) -> str:
-    """记录角色新增了一张图（实际文件由上传接口写入，这里只做登记校验）。"""
-    full = os.path.join(config.CHARACTER_LIB_DIR, folder)
-    if not os.path.isdir(full):
-        raise ValueError("角色不存在")
-    return filename
+    shutil.rmtree(folder_path(folder))
 
 
 def remove_image(folder: str, filename: str):
-    """删除角色里的某张图。"""
-    full = os.path.join(config.CHARACTER_LIB_DIR, folder)
-    path = os.path.join(full, filename)
-    if os.path.exists(path):
-        os.remove(path)
+    Path(get_image_path(folder, filename)).unlink()
 
 
 def get_image_path(folder: str, filename: str) -> str:
-    """返回角色图片的绝对路径（供预览）。"""
-    full = os.path.join(config.CHARACTER_LIB_DIR, folder, filename)
-    if not os.path.exists(full):
+    if filename not in get_character(folder)["images"]:
         raise ValueError("图片不存在")
-    return full
-
-
-if __name__ == "__main__":
-    config.ensure_dirs()
-    print("角色列表:", list_characters())
+    return str(folder_path(folder) / filename)

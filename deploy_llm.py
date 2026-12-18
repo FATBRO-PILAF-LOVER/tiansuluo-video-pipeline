@@ -14,7 +14,10 @@
 用法：.venv/Scripts/python.exe deploy_llm.py [实例UUID]
 前提：实例已开机（running）
 """
+import shlex
+import hmac
 import paramiko
+import config
 import os
 import sys
 
@@ -41,12 +44,26 @@ def _get_ssh_info(instance_uuid=None):
     }
 
 
+class PinnedHostKey(paramiko.MissingHostKeyPolicy):
+    """Pin a trusted OpenSSH SHA256 fingerprint before sending authentication."""
+    def __init__(self, fingerprint):
+        self.expected = fingerprint
+
+    def missing_host_key(self, client, hostname, key):
+        if not hmac.compare_digest(key.fingerprint, self.expected):
+            raise paramiko.SSHException("SSH 主机公钥指纹不匹配，已停止连接")
+
+
 def connect(instance_uuid):
     info = _get_ssh_info(instance_uuid)
     info.pop("uuid")
     client = paramiko.SSHClient()
-    client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    pin = os.getenv("TSSL_SSH_HOST_KEY_SHA256", "").strip()
+    if pin:
+        client.set_missing_host_key_policy(PinnedHostKey(pin))
+    else:
+        client.load_system_host_keys()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     client.connect(**info, timeout=25, banner_timeout=25, auth_timeout=25,
                    allow_agent=False, look_for_keys=False)
     return client
@@ -60,7 +77,10 @@ def start_server(client, port):
     if out.channel.recv_exit_status():
         raise RuntimeError("实例缺少编剧运行环境，请检查 llama_cpp、fastapi 和 uvicorn")
     # flock 在模型加载期间也能防止重复部署。
-    command = (f"exec flock -n /root/.tssl-{port}.lock {python} "
+    env = "CUDA_VISIBLE_DEVICES='' TSSL_LLM_MODEL=" + shlex.quote(config.LLM_MODEL)
+    if os.getenv("TSSL_REMOTE_GGUF"):
+        env += " TSSL_REMOTE_GGUF=" + shlex.quote(os.environ["TSSL_REMOTE_GGUF"])
+    command = (f"exec flock -n /root/.tssl-{port}.lock env {env} {python} "
                f"/root/tssl_llm_server.py --host 127.0.0.1 --port {port}")
     with client.open_sftp() as sftp:
         sftp.put(LOCAL_SERVER, "/root/tssl_llm_server.py")

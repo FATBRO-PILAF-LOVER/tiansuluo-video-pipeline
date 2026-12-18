@@ -6,13 +6,14 @@
   鉴权: headers = {"Authorization": "开发者Token"}
 
 需要用户在 AutoDL 控制台 → 账号 → 设置 → 开发者Token 生成一个 token，
-填入环境变量 TSSL_AUTODL_TOKEN（或 config.py），之后开关机/查地址全自动，
+填入环境变量 TSSL_AUTODL_TOKEN，之后开关机/查地址全自动，
 用户无需再打开网页。
 
 参考开源方案 autodl-cli（npm），本模块是它的 Python 等价实现的最小集。
 """
 
 import json
+import math
 import os
 import time
 import requests
@@ -28,6 +29,22 @@ except ImportError:
 # 从环境变量读 token（不硬编码，避免泄露）
 TOKEN = os.environ.get("TSSL_AUTODL_TOKEN", "")
 INSTANCE_UUID = os.environ.get("TSSL_AUTODL_INSTANCE_UUID", "")
+
+
+def max_hourly():
+    value = float(os.getenv("TSSL_MAX_HOURLY_YUAN") or "4")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("TSSL_MAX_HOURLY_YUAN 需要填写大于零的每小时限价")
+    return value
+
+
+START_FAILED = "shutdown_by_starting_error"
+STOPPED = {"stopped", "shutdown"}
+INACTIVE = STOPPED | {START_FAILED}
+
+
+class StartupFailed(RuntimeError):
+    """The provider explicitly reports shutdown following a startup error."""
 
 
 class NoStock(RuntimeError):
@@ -49,7 +66,7 @@ class AutoDLClient:
         url = API_HOST + path
         # 实测确认：list 用 POST(json body)，status/snapshot 用 GET(query params)
         if method == "GET":
-            r = self.session.get(url, params=body, timeout=30)
+            r = self.session.get(url, params=body, timeout=30, allow_redirects=False)
         else:
             r = self.session.post(url, json=body, timeout=30, allow_redirects=False)
         data = r.json()
@@ -59,12 +76,28 @@ class AutoDLClient:
                 raise RuntimeError("AutoDL 鉴权失败，请检查 Token")
             message = str(data.get("msg") or "")[:200]
             if path.endswith("/power_on") and any(x in message.lower() for x in
-                    ("暂无库存", "库存不足", "暂无可用算力", "无可用算力", "算力不足", "暂无可用gpu", "out of stock")):
+                    ("暂无库存", "库存不足", "无卡可用", "暂无可用算力", "无可用算力", "算力不足", "暂无可用gpu", "out of stock", "暂时无卡", "无库存")):
                 raise NoStock(message)
             raise RuntimeError(f"AutoDL 请求失败 [{code}] {message}")
         return data.get("data")
 
     # ---------- 实例管理 ----------
+    def balance(self):
+        """Account balance in yuan, no key or service address in responses."""
+        r = self.session.post("https://api.autodl.com/api/v1/dev/wallet/balance",
+                              timeout=12, allow_redirects=False)
+        r.raise_for_status()
+        obj = r.json()
+        if obj.get("code") != "Success":
+            raise RuntimeError("无法确认账户余额")
+        return int(obj["data"]["assets"])/1000
+
+    def hourly(self, uid):
+        price = int(self.get_snapshot(uid).get("payg_price") or 0)
+        if price <= 0:
+            raise RuntimeError("无法确认按量计费价格，未启动")
+        return price/1000
+
     def list_instances(self, page_index=1, page_size=10):
         """列出所有应用实例。"""
         return self._call("POST", "/api/v1/adl_dev/dev/instance/pro/list",
@@ -110,8 +143,12 @@ class AutoDLClient:
         while time.monotonic() < deadline:
             try:
                 reason = self.get_status(instance_uuid)
+                if reason == START_FAILED:
+                    raise StartupFailed("AutoDL 报告开机失败并已停止，未提交视频。请核对后用原分镜重试。")
                 if reason == "running":
                     return self.probe(instance_uuid)
+            except StartupFailed:
+                raise
             except (requests.RequestException, RuntimeError, ValueError) as exc:
                 reason = type(exc).__name__
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
@@ -146,9 +183,16 @@ class AutoDLClient:
             return [{"uuid": INSTANCE_UUID, "priority": 0}]
         if not config.INSTANCE_POOL_ENABLED:
             raise RuntimeError("单实例模式请设置 TSSL_AUTODL_INSTANCE_UUID")
-        pool = self._instances_to_pool(self.list_all_instances())
+        # Never infer ownership by probing every other application in the account.
+        if not os.getenv("TSSL_AUTODL_APP_NAME") and (
+                (os.getenv("TSSL_WORKFLOW") or "h3").lower() != "h3" or os.getenv("TSSL_WORKFLOW_BINDINGS")):
+            raise RuntimeError("其他工作流请指定目标 AutoDL 实例或应用名")
+        expected = os.getenv("TSSL_AUTODL_APP_NAME") or "MINIMAX-H3提速500高画质"
+        pool = self._instances_to_pool(
+            [x for x in self.list_all_instances()
+             if (x.get("cg_application_info") or {}).get("application_name") == expected])
         if not pool:
-            raise RuntimeError("未发现应用实例，请检查实例池")
+            raise RuntimeError("未发现匹配的应用，请设置 TSSL_AUTODL_INSTANCE_UUID 或核对应用名称")
         return pool
 
     @staticmethod
@@ -213,10 +257,17 @@ class AutoDLClient:
                 return result(p, self.wait_ready(p["uuid"], timeout))
         if not allow_start:
             raise RuntimeError("没有已运行的编剧实例，请先开机或直接用原文生成")
-        if any(st not in ("stopped", "shutdown") for _, st in states):
+        if any(st not in INACTIVE for _, st in states):
             raise RuntimeError("实例状态未确定，暂停开机，请先刷新状态")
-        for p, _ in states:
+        limit = max_hourly()
+        excluded = False
+        for p, state in states:
+            if state == START_FAILED:
+                continue
             uid = p["uuid"]
+            if self.hourly(uid) > limit:
+                excluded = True
+                continue
             try:
                 self.power_on(uid, wait_ready=False)
             except NoStock:
@@ -228,6 +279,10 @@ class AutoDLClient:
             if on_start:
                 on_start(uid, True)
             return result(p, self.wait_ready(uid, timeout), True)
+        if any(st == START_FAILED for _, st in states):
+            raise StartupFailed("有实例上次开机失败，其余实例缺货或超过限价，请检查控制台。")
+        if excluded:
+            raise NoStock(f"限价 {limit:g} 元/小时内没有可用实例，未启用更贵的备卡")
         raise NoStock("实例池均明确返回算力或库存不足")
 
     def get_comfyui_url(self, instance_uuid=None):
@@ -243,8 +298,7 @@ class AutoDLClient:
 def normalize_comfyui_url(domain: str) -> str:
     """把 AutoDL 返回的 service_6006_domain 规范成完整 URL。
 
-    AutoDL 返回的 domain 可能是「xxx.autodl.com:8443」（不带协议），
-    也可能已带 https://。这里统一补全，并确保端口存在。
+    平台可能返回不带协议的主机和端口。保留原有端口，缺少协议时补全 https://。
     """
     domain = (domain or "").strip()
     if not domain:

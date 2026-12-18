@@ -1,105 +1,109 @@
-# 天素罗 AI 视频流水线 — 使用说明
+# 天素罗视频工作台
 
-本地工作台支持原文直接生成、Qwen 编剧后审阅生成，以及故事分段和本地拼接。视频由 AutoDL 上的 ComfyUI / MiniMax H3 生成。
+**v2.0.0-rc.2** · 本机运行的单用户视频工作台。输入一句创意，选角色，做一条视频，或者把同一故事拆成多段再合成 MP4。可先看分镜，也可一键成片。
 
-当前候选版为 **v2.0.0-rc.1**。旧版调用方请先阅读[更新记录和迁移说明](CHANGELOG.md)，特别是关机接口的目标实例参数。候选版已通过本地验证，仍待真实云端联调。
+| 你想做什么 | 最少需要什么 |
+| --- | --- |
+| 创建角色、查看角色描述如何进入提示词 | 本机工作台 |
+| 写剧本、预览分镜 | 本机 Qwen 或兼容 OpenAI 的编剧接口 |
+| 按原文生成单片 | 可用的 ComfyUI 视频工作流 |
+| 从主题生成连续视频 | 编剧 + 视频工作流，拼接在本机完成 |
+| 回看、下载、替换配乐 | 本机已取回的文件 |
 
-## 快速开始
+## 1　启动工作台
+
+需要 Python 3.10 及以上版本。推荐 64 位 Python 3.13。Windows 下将源码完整解压到可写目录，**双击 [start.bat](start.bat)**。首次会在项目里建立 `.venv` 并联网安装 Python 依赖。启动后访问 [本机工作台](http://127.0.0.1:8000/)，保留终端窗口。直接打开 HTML 会显示启动指引。
+
+也可以在项目根目录手动安装。已有环境升级时请先装新版依赖。
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe doctor.py
+.\.venv\Scripts\python.exe start.py
+```
+
+Linux / macOS 可使用下列命令。本文命令在 Windows 上实测，其他平台需自行准备兼容的编剧引擎或接口。
 
 ```bash
-# 1. 安装依赖
-pip install -r requirements.txt
-
-# 2. 配置密钥：复制模板为 .env 并填入你的 AutoDL Token
-cp .env.example .env   # 然后编辑 .env，填 TSSL_AUTODL_TOKEN
-
-# 3. 启动后端
-python -m uvicorn server:app --host 127.0.0.1 --port 8000
-
-# 4. 浏览器打开前端
-# http://127.0.0.1:8000/
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+python doctor.py
+python start.py --no-browser
 ```
 
-## 项目结构
+下文的 `python` 指项目虚拟环境的解释器。端口被占用时可用 `python start.py --port 8010`。工作台只监听本机，内含可操作收费资源的接口。请使用单个服务进程，避免热重载、多进程和直接暴露到公网。远程使用时，通过自己的认证和安全隧道访问回环端口。
 
-```
-E:\天素罗\视频流水线\
-├── server.py             # Web 后端（FastAPI）：接口 + 看门狗自动关机
-├── static/index.html     # 前端页面（开关机开关 + 心跳 + 进度）
-├── config.py             # 全局配置（密钥走 .env，不硬编码）
-├── 角色配置.json          # 角色设定（换角色/开源只需改这里）
-├── autodl_control.py     # AutoDL 实例控制（开关机/查地址）
-├── module1_编剧.py        # LLM 生成 Zealman 结构化剧本
-├── module2_提示词转换.py   # 剧本 + 参考图 打包
-├── module3_生成.py        # ComfyUI 提交/轮询/下载
-├── llm_server.py         # 实例端 LLM 服务（Qwen3-VL-8B-Instruct-abliterated，OpenAI 兼容）
-├── llm_tunnel.py         # SSH 隧道：实例 LLM 端口 → 本机 localhost
-├── deploy_llm.py         # 一键在实例上部署/启动 LLM 服务（幂等）
-├── main.py               # 命令行入口（非 Web 模式）
-├── .env                  # 私密配置（token，已被 gitignore）
-├── .env.example          # 配置模板（开源分享用）
-├── refs/                 # 角色参考图（定妆图）
-├── outputs/              # 生成的成片
-├── workflow/             # ComfyUI workflow 模板 JSON
-└── logs/                 # 日志
+**第一次体验**可以不填任何密钥。打开「角色仓库」，创建一个角色，填写外形、材质和动作限制，选「仅用文字」或加一张参考图。点击「使用这个角色」，输入主题，再点「查看实际描述」。新安装的仓库是空的，示例角色规则在 [角色配置.json](角色配置.json)，个人图片需自己提供。
+
+## 2　选择编剧
+
+首次配置时复制 [.env.example](.env.example) 为 `.env`，保留已有个人配置。每行填一项，不加引号或行尾注释。系统环境变量优先。修改后重启工作台。
+
+**推荐本机编剧**。Windows x64 运行以下命令安装约 2.5 GB 的量化模型和 CPU 引擎。下载来自 [Qwen3-4B-Instruct-2507 GGUF](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) 的 ModelScope 镜像或 Hugging Face，以及 [llama.cpp b13418](https://github.com/ggml-org/llama.cpp/releases/tag/b13418)。脚本校验 SHA-256，下载中断后可以重新运行。
+
+```powershell
+.\.venv\Scripts\python.exe setup_writer.py --engine cpu
+# 有合适的显卡和驱动时可额外安装 Vulkan 引擎，复用同一份模型
+.\.venv\Scripts\python.exe setup_writer.py --engine vulkan --engine-only
 ```
 
-## 使用工作台
+设置 `TSSL_WRITER=local` 即可锁定本机编剧。自动引擎模式先试 Vulkan，启动失败且已装 CPU 版时会退回 CPU。每轮编剧按需加载并在完成后退出，首次需要等待。非 Windows 系统可通过 `TSSL_WRITER_BIN` 和 `TSSL_WRITER_GGUF` 指向带相同命令参数的 llama-server 和模型，或直接接入独立接口。
 
-使用项目虚拟环境和单个 FastAPI 进程，浏览器访问 http://127.0.0.1:8000/ 。直接打开 HTML 文件无法调用本地接口。
+**已有编剧接口**可填写以下三项，在需要鉴权时再填 `TSSL_LLM_API_KEY`。地址应为服务的 API 根地址，程序会追加 `/chat/completions`。提供方可能收取费用。编剧获得主题、角色文字、图号和时长要求，参考图片在生成视频时交给视频服务。
 
-- **按原文生成** 直接提交输入文本，无需编剧服务。默认 9:16、15 秒，支持选择画幅和 1–24 秒。节点未公布所选画幅时中止提交。实际支持的秒数、尺寸以目标节点和下载文件为准。
-- **LLM 优化提示词** 需要已运行的实例或外部编剧服务，支持 15–24 秒。可编辑剧本后选择「按此剧本生成」。故事拆为 2–6 段，每段 4–10 秒，合计不超过 48 秒。每段保留原片，拼接沿用第一段尺寸，缺少音轨的分段补静音。
-- **参考图** 仅发送本次选择的图片。按选入顺序编号，最多 9 张，其中环境图最多 2 张。编剧接收图号、类别和用户文字，需在文字中说明本体、卵等具体关系。命令行 main.py 默认使用 refs/。参考音频暂未接入。
-- **原片** 工作台在内存里移除 RTX 超分节点并重连输入，保留原始模板。手动调试模板可在 inject_prompt 的 item 里指定 use_rtx=True，该路径仍可能因显卡支持问题失败。
-
-## 费用与恢复
-
-开机和提交生成可能启动收费算力。仅明确无库存时尝试下一台。开机结果未知时先在 AutoDL 控制台核对。已有在线实例只复用，手动关闭时核对目标 UUID。
-
-页面每 15 秒发送心跳。失联超过 60 秒且没有活动任务、没有待取回或提交不明的任务、远端队列确认空闲时，看门狗只尝试关闭本进程发起并确认开机的实例。手动关机也会检查任务和队列。发出关机请求后需确认最终状态。服务退出后看门狗不再运行，重启后不会继承自动关机权限。
-
-每次提交在本机 logs/job_*.json 保存剧本、参考图文件名、实例编号和任务进度，请按私人素材保管。浏览器在同一站点记住三个任务编号。查询断线可重新查询，轮询或下载超时用「继续原任务」按原实例与 prompt_id 取回。故事模式会继续生成原计划中尚未提交的分段。若提交结果未知且没有 prompt_id，请先核对远端历史与队列，确认已保存结果再解除关机保护。恢复期间与保护生效期间，运行中的实例仍可能计费。
-
-## 配置说明
-
-所有密钥在 `.env`（不入库）：
-
-| 变量 | 说明 |
-|---|---|
-| `TSSL_AUTODL_TOKEN` | AutoDL 开发者 Token（控制台 → 账号 → 设置 → 开发者Token） |
-| `TSSL_AUTODL_INSTANCE_UUID` | 实例 UUID（可选，不填则自动发现账号下所有实例） |
-| `TSSL_INSTANCE_POOL` | 实例池（可选，手动指定实例顺序/优先级，默认自动发现） |
-| `TSSL_LLM_BASE_URL` | 本地开源 LLM 的 OpenAI 兼容地址 |
-| `TSSL_LLM_MODEL` | LLM 模型名 |
-
-### 实例池
-
-优先使用显式 TSSL_INSTANCE_POOL，其次为 TSSL_AUTODL_INSTANCE_UUID。两者都留空时默认自动发现账号内实例，优先复用已经运行且 ComfyUI 检查通过的服务。若账号有其他用途的实例，建议明确指定池范围。关闭实例池后需要设置单实例 UUID。
-
-## 编剧 LLM 部署（复用镜像内置 GGUF + llama.cpp）
-
-编剧 LLM **无需重新下载模型**——「MINIMAX-H3提速500高画质」镜像已预置
-`Qwen3-VL-8B-Instruct-abliterated` GGUF 模型（无审查、非 thinking 型，4.7G），
-通过 llama_cpp 加载，SSH 隧道映射到本机。**前提：实例已开机（running）**。
-
-```bash
-# 一键部署（幂等）：传 llm_server.py → 启动服务 → 验证就绪
-.venv/Scripts/python.exe deploy_llm.py
+```dotenv
+TSSL_WRITER=external
+TSSL_LLM_BASE_URL=http://127.0.0.1:8080/v1
+TSSL_LLM_MODEL=your-model-name
 ```
 
-部署完成后，`module1_编剧.py` 调用时会**自动建立 SSH 隧道**（`llm_tunnel.py`）
-把实例的 8001 端口映射到本机 `127.0.0.1:8001`，无需手动操作。
+`TSSL_WRITER=auto` 按独立接口、本地引擎、AutoDL 实例内编剧的顺序选择已配置方案。请求发出后不会因超时自动转投其他接口。旧版实例内编剧依赖特定镜像和 SSH，见[工作流与接入说明](docs/workflows.md)。如果已有视频后端、暂时没有编剧，单片可勾选「直接用原文」。
 
-> 注意：
-> - AutoDL 应用实例只固定转发 6006(ComfyUI)/6008(控制面板)，
->   自定义端口（LLM 的 8001）必须走 SSH 隧道才能被本机访问。
-> - 后台启动 LLM 服务必须用「独立 tssl_start_llm.sh + nohup」方式，
->   paramiko `exec_command` 直接 `nohup ... &` 的进程会随会话关闭被清理。
+## 3　连接视频服务
 
-## 开源注意事项
+选下面的一条路径。安装本项目不会自动下载视频权重、创建云主机或创建 AutoDL 实例。
 
-- **密钥绝不入库**：所有 token/API key 走 `.env`，`.gitignore` 已忽略。
-- **角色可配置**：`角色配置.json` 里改角色名/锚点描述/红线说明，即可换成其他角色，无需改代码。
-- **参考图是业务数据**：`refs/` 目录已 gitignore，开源时需用户自己准备。
-- 分享时只提供 `.env.example`（模板），不含真实 token。
+**自管 ComfyUI** 可用内置 Wan 2.2 5B 方案。按 [ComfyUI 官方文档](https://docs.comfy.org/tutorials/video/wan/wan2_2) 准备对应模型并先在 ComfyUI 里确认能出片。可用自己的 H3 服务或自定义工作流替代。直连优先于 AutoDL，工作台不负责直连服务的开关机。
+
+```dotenv
+TSSL_COMFYUI_URL=http://127.0.0.1:8188
+TSSL_WORKFLOW=wan22
+```
+
+**AutoDL 应用实例**推荐指定一台已配置 H3 的应用实例。填写下列空值。默认开机单价上限为每小时 4 元，可调整。只有实例池和单机编号都留空时，才按应用名精确匹配。详见[应用实例 API](https://autodl.art/docs/app_api/) 与[工作流配置](docs/workflows.md)。
+
+```dotenv
+TSSL_WORKFLOW=h3
+TSSL_AUTODL_TOKEN=
+TSSL_AUTODL_INSTANCE_UUID=
+TSSL_MAX_HOURLY_YUAN=4
+```
+
+先运行 `python doctor.py`，检查文件、依赖和实际 FFmpeg 编解码。加 `--online` 可查询已配置实例或直连服务，不开关机、不提交视频。实例都关闭时会跳过远端节点检查。算力详情可按需查余额和单价。单价上限约束新开机，**总费用**还取决于实际运行时间、存储等项目，以平台账单为准。
+
+## 4　生成与取回
+
+1. **单条视频**。输入画面描述，选择角色和场景。点「优化提示词」可编辑剧本，也可按原文直接生成。
+2. **连续故事**。推荐先用 4 段 × 5 秒，选择自动衔接。点「先看分镜」检查每一段，或点「一键成片」。允许 2–6 段，每段 4–10 秒，计划总长最多 48 秒。模型按帧数取整，成片长度可能略有差异。
+3. **预览与重拍**。每段生成后会先下载到本机。打开「作品记录」可看完整成片和每段原片。展开第 N 段选择重拍，会复用核验过的前 N−1 段，从第 N 段继续，保留旧版。
+4. **配乐**。点「更换配乐」选择 WAV、MP3、FLAC 或 M4A 文件，单个最大 32 MB。新版本替换完整音轨，保留画面和原声版。此功能在本地执行，不涉及云端音色或参考音频生成。
+
+### 中断与费用
+
+- 生成前需确认算力使用。建议勾选「完成后关闭本工作台启动的实例」。复用外部已运行实例时，请在服务方自行管理关机。
+- 关闭网页后，后台服务能继续工作。关掉启动窗口、电脑睡眠或网络中断会影响轮询、下载和自动关机。云端运行可能继续计费。请保持本机运行并查看任务末尾的关机状态。
+- 收到超时或提交结果不明提示时，打开原任务，点「核对并续接任务」。已有远端任务号时继续取回，提交结果不明时只按客户端编号查队列和历史。若成功取回，会继续执行本次原计划里剩余的段落。避免重新点击生成。
+- 只有确认未尝试过视频提交的启动失败，才会出现「用原分镜重连」。此操作可能再次开机。解除关机保护前请核对远端任务和文件。服务重启后不会自行认领上次启动的机器。
+- 生成期间、队列状态未知、存在未解除保护的暂停任务时会阻止普通关机。空闲看门狗会在页面约一分钟没有心跳后检查工作台归属及远端队列。
+
+## 数据、排错与验证
+
+`角色仓库/` 存描述和角色图，`uploads/` 存临时参考图，`prompts/` 存草稿，`logs/` 存恢复记录，`outputs/` 存原片，`final/` 存成片及配乐版。可用 `TSSL_BASE_DIR` 指定独立数据目录。记录含本机路径，升级时保留目录和盘符。模型在源码下的 `.local/writer/`。请备份个人文件，密钥、这些运行数据和模型均不随源码分发。
+
+- [工作流、模型和自定义映射](docs/workflows.md)
+- [命令行、接口、排错和验收](docs/verification.md)
+- [迁移与版本记录](CHANGELOG.md)
+
+本候选版已在 Windows 上实际完成 H3 单片、四段故事、保留前三段重拍结尾和本机拼接。Wan 2.2 和自定义模板通过离线验证，未确认在你的机器上能运行对应权重。仓库代码、第三方依赖、模型权重、服务及个人素材分别适用各自的许可和使用条件。

@@ -11,20 +11,29 @@
 """
 
 import os
+import re
+import requests
 import time
 import threading
+import tempfile
 import uuid
 import json
 from pathlib import Path
 from typing import Literal
-import shutil
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import config
+import cast
+import writer
+import workflow_profiles as profiles
+import hashlib
+import secrets
 import autodl_control as ac
 import module1_编剧 as m1
 import module2_提示词转换 as m2
@@ -32,12 +41,45 @@ import module3_生成 as m3
 import module4_拼接 as module4
 import character_lib as clib
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.1")
+@asynccontextmanager
+async def lifespan(app):
+    config.ensure_dirs()
+    _restore_jobs()
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.stop()
+
+
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.2", lifespan=lifespan)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
+    host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
+    if host.strip()
+])
+
+
+@app.middleware("http")
+async def same_origin(request, call_next):
+    # Browser forms can send POST to localhost without reading the response. Reject foreign origins.
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        if ((origin and origin.lower() != f"{request.url.scheme}://{request.headers.get('host', '')}".lower())
+                or request.headers.get("sec-fetch-site") == "cross-site"):
+            return JSONResponse({"detail": "请从工作台同一地址发起请求"}, status_code=403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if request.url.path == "/" or request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 # 单进程运行。启动选择串行，关机与登记新任务互斥。
 _selection = threading.Lock()
 _writer = threading.Lock()
+_postproduction = threading.Lock()
 _jobs_lock = threading.RLock()
 _jobs = {}
 _active_instance_uuid = None
@@ -51,14 +93,16 @@ def _remember_start(uid, confirmed):
     _active_instance_uuid, _owned, _pending, _closing = uid, confirmed, not confirmed, False
 
 
-def _select(allow_start=True):
+def _select(allow_start=True, on_target=None):
     global _active_instance_uuid, _owned, _pending, _closing
+    if config.COMFYUI_BASE_URL:
+        return {"uuid": "direct", "comfyui_url": config.COMFYUI_BASE_URL, "started_here": False}
     with _selection:
         client = ac.AutoDLClient()
         uid = _active_instance_uuid
         if uid:
             status = client.get_status(uid)
-            if status not in ("stopped", "shutdown"):
+            if status not in ac.INACTIVE:
                 if _closing:
                     raise RuntimeError("上次关机尚未确认，请稍后刷新")
                 if _pending and status != "running":
@@ -69,7 +113,11 @@ def _select(allow_start=True):
             if _pending or _protected(uid):
                 raise RuntimeError("上次开机或任务未确认，暂停自动开机，请检查控制台")
             _active_instance_uuid, _owned, _closing = None, False, False
-        result = client.pick_available_instance(allow_start=allow_start, on_start=_remember_start)
+        def remember(uid, confirmed):
+            _remember_start(uid, confirmed)
+            if on_target:
+                on_target(uid, confirmed)
+        result = client.pick_available_instance(allow_start=allow_start, on_start=remember)
         _active_instance_uuid = result["uuid"]
         _owned = result["started_here"]
         return result
@@ -101,6 +149,7 @@ class Watchdog:
         self._enabled = True      # 是否启用自动关机
         self._active_jobs = 0
         self._thread = None
+        self._stop = threading.Event()
         self._lock = threading.RLock()
 
     def beat(self):
@@ -112,6 +161,7 @@ class Watchdog:
         """启动后台检查线程。"""
         if self._thread and self._thread.is_alive():
             return
+        self._stop.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
@@ -147,11 +197,13 @@ class Watchdog:
                 raise ValueError("工作台有任务正在处理，暂不关机")
             if not uid or (not automatic and uid != expected):
                 raise ValueError("工作台实例已变化，请刷新确认目标")
+            if not _owned:
+                raise ValueError("此实例并非本工作台确认启动，请在控制台管理")
             if _protected(uid) and not acknowledge:
                 raise ValueError("存在待取回或提交结果未知的任务，请先核对")
             client = ac.AutoDLClient()
             state = client.get_status(uid)
-            if state in ("shutdown", "stopped"):
+            if state in ac.INACTIVE:
                 _active_instance_uuid, _owned, _pending, _closing = None, False, False, False
                 return {"status": "stopped", "instance_uuid": uid}
             if state != "running" or _closing:
@@ -168,9 +220,13 @@ class Watchdog:
             _owned = False
             return {"status": "shutting_down", "instance_uuid": uid}
 
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(2)
+
     def _loop(self):
-        while True:
-            time.sleep(self.CHECK_INTERVAL)
+        while not self._stop.wait(self.CHECK_INTERVAL):
             try:
                 self.shutdown(automatic=True)
             except Exception as exc:
@@ -180,11 +236,18 @@ class Watchdog:
 watchdog = Watchdog()
 
 
-class VideoRequest(BaseModel):
-    request_id: str = Field(default="", pattern="^[a-f0-9]{32}$|^$")
+class Inputs(BaseModel):
     ref_images: list[dict] = Field(default_factory=list, max_length=config.REF_IMAGE_MAX)
-    ref_audios: list = Field(default_factory=list)
     aspect_ratio: Literal["9:16", "16:9", "1:1"] = "9:16"
+
+
+class VideoRequest(Inputs):
+    request_id: str = Field(default="", pattern="^[a-f0-9]{32}$|^$")
+    ref_audios: list = Field(default_factory=list)
+    cast_id: str = ""
+    quality: Literal["draft", "standard", "high"] = "standard"
+    shutdown_after: bool = False
+    exact_aspect: bool = True
 
 
 class GenerateRequest(VideoRequest):
@@ -195,22 +258,31 @@ class GenerateRequest(VideoRequest):
 
 
 class StoryGenerateRequest(VideoRequest):
+    continuity: bool = True
+    transition: Literal["auto", "motion", "frame", "cut"] = "frame"
     outline: str = ""
-    segments: list[dict]
+    segments: list[dict] = Field(default_factory=list, max_length=6)
+    auto_plan: bool = False
+    count: int = Field(4, ge=2, le=6)
+    seconds: int = Field(5, ge=4, le=10)
+    source_job_id: str = Field("", pattern="^[a-f0-9]{32}$|^$")
+    reuse_count: int = Field(0, ge=0, le=5)
 
 
-class ReferenceHints(BaseModel):
+class ReferenceHints(Inputs):
     ref_image_count: int = Field(default=0, ge=0, le=config.REF_IMAGE_MAX)
     kinds: list[Literal["char", "env"]] = Field(default_factory=list, max_length=config.REF_IMAGE_MAX)
 
 
 class OptimizeRequest(ReferenceHints):
     theme: str
-    duration_sec: int | None = Field(default=None, ge=15, le=24)
+    duration_sec: int | None = Field(default=None, ge=1, le=config.TOTAL_DURATION_MAX)
 
 
 class StoryOptimizeRequest(ReferenceHints):
     outline: str
+    count: int = Field(3, ge=2, le=6)
+    seconds: int = Field(6, ge=4, le=10)
 
 
 def _get_autodl_client():
@@ -221,6 +293,25 @@ def _get_autodl_client():
         raise HTTPException(status_code=400, detail=str(e))
 
 
+def _save_upload(file, destination, audio=False):
+    size = file.size
+    limit = 32 * 1024 * 1024
+    if size is not None and size > limit:
+        raise ValueError("单个文件最大 32 MB")
+    data = file.file.read(limit + 1)
+    if not data or len(data) > limit:
+        raise ValueError("请上传有效文件，最大 32 MB")
+    if not audio:
+        signatures = {".png": b"\x89PNG\r\n\x1a\n", ".bmp": b"BM", ".jpg": b"\xff\xd8\xff",
+                      ".jpeg": b"\xff\xd8\xff", ".webp": b"RIFF"}
+        ext = Path(destination).suffix
+        if (ext not in signatures or not data.startswith(signatures[ext])
+                or (ext == ".webp" and data[8:12] != b"WEBP")):
+            raise ValueError("文件内容与图片格式不符，请重新导出图片")
+    with open(destination, "xb") as out:
+        out.write(data)
+
+
 def _instance_status(client, uuid_):
     """查实例状态，容错返回字符串。"""
     try:
@@ -229,18 +320,14 @@ def _instance_status(client, uuid_):
         return "unknown"
 
 
-# ============ 生命周期 ============
-@app.on_event("startup")
-async def startup():
-    config.ensure_dirs()
-    _restore_jobs()
-    watchdog.start()
-    print("[server] 已启动，看门狗已就绪")
-
 
 # ============ 实例控制接口 ============
 @app.get("/api/instance/status")
 def instance_status():
+    if config.COMFYUI_BASE_URL:
+        return {"pool": [], "status": "direct", "owned": False, "busy": bool(watchdog._active_jobs)}
+    if not ac.TOKEN:
+        return {"pool": [], "status": "unconfigured", "owned": False, "busy": False}
     client = _get_autodl_client()
     pool = [{"uuid": p["uuid"], "status": _instance_status(client, p["uuid"]),
              "priority": p.get("priority", 0), "region": p.get("region", ""),
@@ -248,7 +335,7 @@ def instance_status():
     global _owned, _closing
     uid = _active_instance_uuid
     state = next((p["status"] for p in pool if p["uuid"] == uid), "unknown" if uid else "stopped")
-    if uid and state in ("stopped", "shutdown"):
+    if uid and state in ac.INACTIVE:
         with watchdog._lock:
             if not watchdog._active_jobs and uid == _active_instance_uuid:
                 _owned = _closing = False
@@ -267,15 +354,41 @@ def instance_power_on(checked_stopped: str = ""):
         if checked_stopped:
             with _selection:
                 if (checked_stopped != _active_instance_uuid or not _pending or
-                        ac.AutoDLClient().get_status(checked_stopped) not in ("shutdown", "stopped")):
+                        ac.AutoDLClient().get_status(checked_stopped) not in ac.INACTIVE):
                     raise RuntimeError("实例状态已变化，请再次核对")
                 _pending = False
         result = _select()
-        return {**result, "status": "running", "instance_uuid": result["uuid"]}
+        return {"status": "running", "instance_uuid": result["uuid"], "owned": result["started_here"]}
     except Exception as e:
         raise HTTPException(502, _error(e)) from e
     finally:
         watchdog.job_finished()
+
+
+@app.get("/api/instance/prices")
+def instance_prices():
+    """Read only when the user asks. Do not make a reservation or probe a service."""
+    if config.COMFYUI_BASE_URL or not ac.TOKEN:
+        raise HTTPException(400, "当前未通过工作台管理 AutoDL")
+    client = _get_autodl_client()
+    try:
+        pool = client.get_pool()
+        limit = ac.max_hourly()
+    except Exception as exc:
+        raise HTTPException(502, _error(exc)) from exc
+    try:
+        balance = client.balance()
+    except (requests.RequestException, TypeError, KeyError, ValueError, RuntimeError):
+        balance = None
+    prices = []
+    for p in pool[:10]:
+        uid = p["uuid"]
+        try:
+            rate = client.hourly(uid)
+        except (requests.RequestException, TypeError, KeyError, ValueError, RuntimeError):
+            rate = None
+        prices.append({"suffix": uid[-6:], "hourly": rate, "within_limit": rate is not None and rate <= limit})
+    return {"balance": balance, "prices": prices, "more": len(pool) > len(prices), "limit": limit}
 
 
 @app.post("/api/instance/power_off")
@@ -348,7 +461,7 @@ def upload_character_image(folder: str, file: UploadFile = File(...)):
     """给角色上传一张图，存到角色文件夹。"""
     watchdog.beat()
     try:
-        full = os.path.join(config.CHARACTER_LIB_DIR, folder)
+        full = clib.folder_path(folder)
         if not os.path.isdir(full):
             raise ValueError("角色不存在")
         # 校验扩展名
@@ -357,8 +470,7 @@ def upload_character_image(folder: str, file: UploadFile = File(...)):
             raise ValueError("仅支持 png/jpg/jpeg/webp/bmp 图片")
         safe_name = f"{uuid.uuid4().hex}{ext}"
         dest = os.path.join(full, safe_name)
-        with open(dest, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+        _save_upload(file, dest)
         return {"filename": safe_name}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -389,7 +501,7 @@ def get_character_image(folder: str, filename: str):
 
 # ============ 上传接口（任务参考图/音频，存本地，生成时再传 ComfyUI）============
 @app.post("/api/upload")
-async def upload_ref(file: UploadFile = File(...), kind: str = Form("char")):
+def upload_ref(file: UploadFile = File(...), kind: str = Form("char")):
     """上传任务的参考图/音频，存到本地 uploads 目录，返回服务器端文件名。
 
     kind: char=角色图, env=环境图, audio=音频
@@ -402,11 +514,14 @@ async def upload_ref(file: UploadFile = File(...), kind: str = Form("char")):
             raise HTTPException(400, "不支持该文件格式")
         safe_name = f"{prefix}_{uuid.uuid4().hex}{ext}"
         dest = os.path.join(config.UPLOAD_DIR, safe_name)
-        with open(dest, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+        if kind not in ("char", "env", "audio") or (kind == "audio") != (ext in {".mp3",".wav",".flac",".m4a"}):
+            raise HTTPException(400, "上传类型与文件格式不符")
+        _save_upload(file, dest, audio=kind=="audio")
         return {"filename": safe_name, "kind": kind}
     except HTTPException:
         raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"上传失败: {e}")
 
@@ -414,8 +529,9 @@ async def upload_ref(file: UploadFile = File(...), kind: str = Form("char")):
 @app.get("/api/upload/{filename}")
 def get_upload(filename: str):
     """预览本地已上传的参考图。"""
-    path = os.path.join(config.UPLOAD_DIR, filename)
-    if not os.path.exists(path):
+    path = (Path(config.UPLOAD_DIR) / filename).resolve()
+    if (path.parent != Path(config.UPLOAD_DIR).resolve() or not path.is_file()
+            or path.suffix.lower() not in clib.IMAGE_EXTS | {".mp3", ".m4a", ".flac", ".wav"}):
         raise HTTPException(status_code=404, detail="文件不存在")
     return FileResponse(path)
 
@@ -427,23 +543,57 @@ def _error(exc):
     return f"连接或处理失败（{type(exc).__name__}），请检查目标实例及对应服务"
 
 
+@app.get("/api/capabilities")
+def capabilities():
+    return {"version": app.version, "writer": writer.status(),
+            "video": "direct" if config.COMFYUI_BASE_URL else ("autodl" if ac.TOKEN else "unconfigured"),
+            "max_seconds": config.TOTAL_DURATION_MAX,
+            "workflow": m3.profile_name(), "max_images": m3.image_limit(),
+            "profile": profiles.selected(), "motion": profiles.selected() == "h3",
+            "frame": m3.frame_available(0), "max_hourly": ac.max_hourly() if ac.TOKEN and not config.COMFYUI_BASE_URL else None}
+
+
 def _write_script(req, story=False):
     text = (req.outline if story else req.theme).strip()
     if not text or (req.kinds and len(req.kinds) != req.ref_image_count):
         raise HTTPException(400, "请检查主题及参考图数量")
-    watchdog.job_started()
+    if story and req.count * req.seconds > config.STORY_TOTAL_DURATION_MAX:
+        raise HTTPException(400, "故事总时长不能超过 48 秒")
+    try:
+        entries, _ = cast.prepare(req.ref_images)
+        if not entries and req.ref_image_count:
+            entries = cast.for_count(req.ref_image_count, req.kinds)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    needs_cloud = writer.provider() == "autodl"
+    if needs_cloud:
+        watchdog.job_started()
     try:
         with _writer:
-            uid = None if config.LLM_BASE_URL else _select(allow_start=False)["uuid"]
-            kwargs = dict(kinds=req.kinds, ref_image_count=req.ref_image_count, instance_uuid=uid)
+            uid = None
+            if needs_cloud:
+                if config.COMFYUI_BASE_URL:
+                    raise RuntimeError("独立 ComfyUI 请搭配本机编剧或外部编剧接口")
+                uid = _select(allow_start=False)["uuid"]
+            kwargs = dict(entries=entries, instance_uuid=uid, ratio=req.aspect_ratio)
+            common = {"cast_id": cast.fingerprint(entries) if req.ref_images else "",
+                      "writer": writer.status(), "cast": entries}
             if story:
-                return m1.generate_story_segments(text, **kwargs)
+                data = m1.generate_story_segments(text, count=req.count, seconds=req.seconds, **kwargs)
+                return {**data, **common}
             script = m1.generate_script(text, duration=req.duration_sec, **kwargs)
-            return {**m1.parse_script_to_segments(script), "saved_path": m1.save_script(script)}
+            return {**m1.parse_script_to_segments(script), **common, "saved_path": m1.save_script(script)}
     except Exception as e:
-        raise HTTPException(502, f"编剧失败，{_error(e)}。单段可用原文直接生成。") from e
+        reason = _error(e)
+        code = 422 if isinstance(e, ValueError) else 502
+        if isinstance(e, (TimeoutError, requests.Timeout)) or "超时" in reason:
+            code = 504
+        if isinstance(e, requests.Timeout):
+            reason = "编剧服务响应超时。请检查编剧端点和可用资源"
+        raise HTTPException(code, f"编剧失败，{reason}。单段可用原文直接生成。") from e
     finally:
-        watchdog.job_finished()
+        if needs_cloud:
+            watchdog.job_finished()
 
 
 @app.post("/api/optimize")
@@ -456,32 +606,139 @@ def story_optimize(req: StoryOptimizeRequest):
     return _write_script(req, story=True)
 
 
-def _reference_paths(req):
+class DraftRequest(ReferenceHints):
+    mode: Literal["single", "story"]
+    theme: str = ""
+    outline: str = ""
+    duration_sec: int | None = Field(default=None, ge=1, le=config.TOTAL_DURATION_MAX)
+    count: int = Field(4, ge=2, le=6)
+    seconds: int = Field(5, ge=4, le=10)
+
+
+_draft_lock = threading.Lock()
+_drafting = set()
+
+
+def _draft_file(draft_id):
+    if not re.fullmatch(r"[a-f0-9]{32}", draft_id):
+        raise HTTPException(400, "编剧请求编号无效")
+    return Path(config.PROMPTS_DIR) / f"draft_{draft_id}.json"
+
+
+def _put_draft(path, record):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf8")
+    temp.replace(path)
+
+
+def _get_draft(path):
+    if not path.is_file():
+        raise HTTPException(404, "本机未找到该编剧任务")
+    record = json.loads(path.read_text(encoding="utf8"))
+    if record["status"] == "writing" and path not in _drafting:
+        record.update(status="failed", message="本地服务曾中断，未重新请求编剧。可自行重试。")
+    return record
+
+
+def _draft_worker(path, record, req):
+    try:
+        result = _write_script(req, req.mode == "story")
+        record.update(status="done", result=result)
+    except HTTPException as exc:
+        record.update(status="failed", message=exc.detail)
+    except Exception as exc:
+        record.update(status="failed", message=_error(exc))
+    finally:
+        with _draft_lock:
+            try:
+                _put_draft(path, record)
+            finally:
+                _drafting.discard(path)
+
+
+@app.post("/api/drafts/{draft_id}")
+def start_draft(draft_id: str, req: DraftRequest):
+    """Persist a writing attempt independently of the browser's HTTP connection."""
+    path = _draft_file(draft_id)
+    digest = hashlib.sha256(req.model_dump_json().encode()).hexdigest()
+    with _draft_lock:
+        if path.exists():
+            record = _get_draft(path)
+            if record["digest"] != digest:
+                raise HTTPException(409, "编剧编号已用于另一份草稿")
+            return record
+        if len(_drafting) >= 3:
+            raise HTTPException(429, "三份草稿都在编剧，请稍后再试")
+        record = dict(draft_id=draft_id, digest=digest, status="writing", started_at=time.time())
+        _put_draft(path, record)
+        _drafting.add(path)
+        try:
+            threading.Thread(target=_draft_worker, args=(path, record.copy(), req), daemon=True).start()
+        except Exception:
+            _drafting.discard(path)
+            raise
+        return record
+
+
+@app.get("/api/drafts/{draft_id}")
+def get_draft(draft_id: str):
+    with _draft_lock:
+        return _get_draft(_draft_file(draft_id))
+
+
+def _links(req, selected=None):
+    """Each link describes how a clip starts. A deliberate cut never references the preceding clip."""
+    if not isinstance(req, StoryGenerateRequest):
+        return []
+    mode = selected or req.transition
+    # A new revision does not assume that the old instance or its latent files still exist.
+    links = []
+    for i, seg in enumerate([{}] * req.count if req.auto_plan else req.segments):
+        if not i or not req.continuity or seg.get("cut") is True or i < req.reuse_count:
+            links.append("cut")
+        elif i == req.reuse_count and mode != "cut":
+            links.append("frame" if m3.frame_available(sum(bool(r.get("image")) for r in req.ref_images))
+                         else "cut")
+        else:
+            links.append(mode)
+    return links
+
+
+def _check_inputs(req):
     if req.ref_audios:
         raise ValueError("参考音频暂未接入，请移除后提交")
-    if sum(r.get("kind") == "env" for r in req.ref_images) > config.ENV_IMAGE_MAX:
-        raise ValueError("环境图最多两张")
-    paths = []
-    for ref in req.ref_images:
-        image, folder = ref.get("image"), ref.get("folder") or ""
-        if (not isinstance(image, str) or not isinstance(folder, str)
-                or ref.get("kind", "char") not in ("char", "env")
-                or any(Path(n).name != n or n in (".", "..") for n in (image, folder))
-                or Path(image).suffix.lower() not in (".png", ".jpeg", ".jpg", ".webp", ".bmp")):
-            raise ValueError("参考图名称或类型无效")
-        roots = [config.CHARACTER_LIB_DIR] if folder else [config.UPLOAD_DIR, config.REFS_DIR]
-        for root in roots:
-            path = (Path(root) / folder / image).resolve()
-            if path.is_relative_to(Path(root).resolve()) and path.is_file():
-                paths.append(str(path))
-                break
-        else:
-            raise ValueError(f"找不到参考图 {image}，请重新选择")
-    return paths
+    entries, paths = cast.prepare(req.ref_images)
+    if req.cast_id and cast.fingerprint(entries) != req.cast_id:
+        raise ValueError("角色描述或参考图已更新，请用当前资料重新编剧后生成")
+    limit = m3.image_limit()
+    if len(paths) > limit:
+        raise ValueError(f"当前工作流最多 {limit} 张参考图")
+    links = _links(req)
+    if "motion" in links and profiles.selected() != "h3":
+        raise ValueError("自定义模板请使用尾帧衔接或独立镜头")
+    if "frame" in links and not m3.frame_available(len(paths)):
+        raise ValueError("连续故事需要留出一个画面衔接图槽，请减少参考图或关闭尾帧衔接")
+    return entries, paths
+
+
+@app.post("/api/prompt/preview")
+def preview(req: GenerateRequest):
+    """Exact raw prompt after character binding, with no LLM or cloud side effects."""
+    try:
+        entries, _ = _check_inputs(req)
+        return {"script": cast.bind(req.script or req.theme, entries, req.theme),
+                "cast": entries, "cast_id": cast.fingerprint(entries)}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 def _checkpoint(job_id):
     return Path(config.LOGS_DIR) / f"job_{job_id}.json"
+
+
+def _has_new_clips(job):
+    """A retake can have previous clips even before selecting a remote service."""
+    return len(job.get("segment_paths", [])) > job.get("request", {}).get("reuse_count", 0)
 
 
 def _save(job_id, **changes):
@@ -498,10 +755,12 @@ def _save(job_id, **changes):
 def _restore_jobs():
     for path in Path(config.LOGS_DIR).glob("job_*.json"):
         job_id = path.stem[4:]
+        if path.is_symlink() or not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            continue
         try:
             job = json.loads(path.read_text(encoding="utf8"))
             if job["status"] not in ("failed", "done", "paused", "unknown"):
-                if job.get("prompt_id") or len(job["segment_paths"]) == job["total"]:
+                if job.get("prompt_id") or (_has_new_clips(job) and not job.get("submitting")):
                     job.update(status="paused", message="服务已重启，可继续取回原任务")
                 elif job.get("submitting"):
                     job.update(status="unknown", message="提交结果未确认，请核对原实例队列和历史")
@@ -523,33 +782,85 @@ def _launch(job_id):
         raise
 
 
+def _reusable(req, entries):
+    """Reuse only verified, completed local clips. The prior job and all media stay untouched."""
+    if not req.source_job_id and not req.reuse_count:
+        return [], []
+    previous = _jobs.get(req.source_job_id)
+    n = req.reuse_count
+    if not previous or previous["mode"] != "story" or not 0 < n < len(req.segments):
+        raise ValueError("请从原故事里选择要重拍的段落")
+    if previous["status"] not in ("done", "failed") and not previous.get("released"):
+        raise ValueError("原任务尚未结束，请先核对或取回原任务")
+    old = previous["request"]
+    source = previous.get("story", {}).get("segments") or old["segments"]
+    if (old["aspect_ratio"] != req.aspect_ratio or entries != previous["cast"]
+            or len(previous["segment_paths"]) < n or len(previous["clips"]) < n):
+        raise ValueError("复用需要原任务的画幅、角色、参考图和已下载的片段")
+    for i in range(n):
+        if any(req.segments[i].get(k) != source[i].get(k) for k in ("duration_sec", "prompt")):
+            raise ValueError(f"第 {i+1} 段已修改，请从该段或更早位置重拍")
+    paths = previous["segment_paths"][:n]
+    for path in paths:
+        file = Path(path)
+        if file.resolve().parent != Path(config.OUTPUTS_DIR).resolve() or not file.is_file():
+            raise ValueError("原片段已移走，请恢复后再试")
+    return list(paths), previous["clips"][:n]
+
+
 def _enqueue(req, story):
     job_id = req.request_id or uuid.uuid4().hex
     body = req.model_dump()
     with watchdog._lock, _jobs_lock:
         if job_id in _jobs:
             job = _jobs[job_id]
-            if job["request"] != body:
+            if job["mode"] != ("story" if story else "single") or type(req)(**job["request"]).model_dump() != body:
                 raise HTTPException(409, "请求编号已用于其他内容")
             return {"job_id": job_id, "status": job["status"], "total": job["total"]}
         try:
-            _reference_paths(req)
-            m3.media_inputs(m3.load_workflow_template())
-            if story:
+            entries, paths = _check_inputs(req)
+            module4._ffmpeg_path()
+            previous_paths, previous_clips = [], []
+            if story and req.auto_plan:
+                if req.reuse_count or req.source_job_id or req.segments or not req.outline.strip():
+                    raise ValueError("自动成片只需要故事主题和分段参数，请勿同时提交已有分镜")
+                if req.count * req.seconds > config.STORY_TOTAL_DURATION_MAX:
+                    raise ValueError("故事总时长不能超过 48 秒")
+            elif story:
                 m1.validate_segments(req.segments)
-                module4._ffmpeg_path()
-                themes = [s.get("summary", "") for s in req.segments]
+                previous_paths, previous_clips = _reusable(req, entries)
+            template = m3.load_workflow_template()
+            m3.validate_template(template, len(paths), "frame" in _links(req))
+            profile_hash = profiles.signature(template, m3._bindings())
+            if story:
+                for seg in req.segments:
+                    cast.bind(seg["prompt"], entries, req.outline)
+                themes = ([f"第 {i+1} 段" for i in range(req.count)] if req.auto_plan else
+                          [str(s.get("summary", "")) for s in req.segments])
             else:
                 themes = [req.theme] if req.theme.strip() else [t for t in req.themes if t.strip()]
                 if not themes:
                     raise ValueError("主题不能为空")
+                if req.script.strip():
+                    cast.bind(req.script, entries, req.theme)
+            if not config.COMFYUI_BASE_URL and not ac.TOKEN:
+                raise ValueError("请先设置 TSSL_COMFYUI_URL 或 AutoDL 凭据，再提交视频")
+            will_write = req.auto_plan if story else not req.script.strip()
+            if will_write and (not writer.status()["configured"] or
+                               (config.COMFYUI_BASE_URL and writer.provider() == "autodl")):
+                raise ValueError("请配置本机编剧或独立编剧接口，单段可用原文直接生成")
         except (ValueError, FileNotFoundError) as e:
             raise HTTPException(400, str(e)) from e
+        subs = [dict(index=i, theme=t, status="queued", output_path=None)
+                for i, t in enumerate(themes)]
+        for i, path in enumerate(previous_paths):
+            subs[i].update(status="done", message="沿用原片", output_path=path)
         _jobs[job_id] = {}
         _save(job_id, status="queued", request=body, mode="story" if story else "single",
               total=len(themes), themes=themes, started_at=time.time(), message="已排队",
-              subs=[dict(index=i, theme=t, status="queued", output_path=None)
-                    for i, t in enumerate(themes)], segment_paths=[], prompt_ids=[],
+              cast=entries, plans=[], seed=secrets.randbits(48), clips=previous_clips,
+              workflow=profiles.selected(), workflow_id=profile_hash,
+              subs=subs, segment_paths=previous_paths, prompt_ids=[],
               prompt_id=None, output_path=None)
         _launch(job_id)
     return {"job_id": job_id, "status": "queued", "total": len(themes)}
@@ -568,9 +879,44 @@ def generate(req: GenerateRequest):
 @app.post("/api/generate/{job_id}/resume")
 def resume(job_id: str):
     with watchdog._lock, _jobs_lock:
-        if job_id not in _jobs or _jobs[job_id]["status"] != "paused":
+        job = _jobs.get(job_id)
+        if not job or (job["status"] != "paused" and not
+                       (job["status"] == "unknown" and job.get("client_id"))):
             raise HTTPException(409, "任务不可恢复或已在处理中")
         _save(job_id, status="queued", released=False, message="正在恢复原任务")
+        _launch(job_id)
+    return {"job_id": job_id}
+
+
+def _can_restart(job):
+    """No cloud prompt has ever been attempted. Submitted jobs use the read-only recovery path."""
+    return (job.get("status") == "failed" and job.get("failure_stage") in (None, "booting")
+            and bool(job.get("plans")) and not job.get("instance_uuid")
+            and job.get("startup_confirmed") is not False
+            and not _has_new_clips(job)
+            and not any(job.get(field) for field in ("submitting", "client_id", "prompt_id",
+                                                     "prompt_ids", "uploaded")))
+
+
+@app.post("/api/generate/{job_id}/retry-start")
+def retry_start(job_id: str):
+    """Explicit paid retry of a confirmed pre-submit failure, reusing the immutable script."""
+    with watchdog._lock, _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job or not _can_restart(job) or _pending:
+            raise HTTPException(409, "不能确认开机或提交状态，未重试，请核对原任务")
+        if job.get("workflow_id") != profiles.signature(m3.load_workflow_template(), m3._bindings()):
+            raise HTTPException(409, "请先恢复原工作流及映射")
+        req = (StoryGenerateRequest if job["mode"] == "story" else GenerateRequest)(**job["request"])
+        try:
+            entries, _ = _check_inputs(req)
+            if entries != job["cast"]:
+                raise ValueError("角色或参考图已更改，请重新编剧")
+            if job["mode"] == "story" and req.reuse_count:
+                _reusable(req, entries)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        _save(job_id, status="queued", failure_stage=None, power_message=None, message="正在使用原分镜重新连接")
         _launch(job_id)
     return {"job_id": job_id}
 
@@ -595,14 +941,81 @@ def _worker(job_id):
         if isinstance(e, m3.SubmissionUnknown) or (job.get("submitting") and not isinstance(e, m3.GenerationFailed)):
             status = "unknown"
         elif not isinstance(e, m3.GenerationFailed) and (
-                job.get("prompt_id") or len(job["segment_paths"]) == job["total"]):
+                job.get("prompt_id") or _has_new_clips(job)):
             status = "paused"
         else:
             status = "failed"
         _save(job_id, status=status, message=_error(e),
+              failure_stage=job["status"],
               released=(len(job["segment_paths"]) == job["total"]))
     finally:
         watchdog.job_finished()
+        if job["status"] in ("done", "failed") and job["request"].get("shutdown_after"):
+            _shutdown_after(job_id, job)
+
+
+def _shutdown_after(job_id, job):
+    uid = job.get("instance_uuid") or job.get("startup_target")
+    with watchdog._lock:
+        if not uid or not _owned or uid != _active_instance_uuid:
+            _save(job_id, power_message="未取得本工作台开机归属，保持原状态")
+            return
+        try:
+            result = watchdog.shutdown(expected=uid)
+        except Exception as e:
+            _save(job_id, power_message="保留实例，请检查队列与费用。" + _error(e))
+            return
+    try:
+        for _ in range(15):
+            if result["status"] == "stopped" or ac.AutoDLClient().get_status(uid) in ac.INACTIVE:
+                _save(job_id, power_message="已确认关机")
+                return
+            time.sleep(4)
+    except Exception:
+        pass
+    _save(job_id, power_message="关机已申请，请核实最终状态")
+
+
+def _make_plans(job_id, job, req, entries, uid=None):
+    plans = []
+    if job["mode"] == "story" and req.auto_plan:
+        _save(job_id, status="writing", message=f"编剧正在把主题拆为 {req.count} 段")
+        with _writer:
+            film = m1.generate_story_segments(req.outline, entries=entries, count=req.count,
+                                              seconds=req.seconds, ratio=req.aspect_ratio, instance_uuid=uid)
+        themes = [seg["summary"] for seg in film["segments"]]
+        _save(job_id, story=film, themes=themes,
+              subs=[dict(job["subs"][i], theme=t) for i, t in enumerate(themes)])
+    for i, theme in enumerate(job["themes"]):
+        if job["mode"] == "story":
+            seg = (job["story"]["segments"] if req.auto_plan else req.segments)[i]
+            script, duration = seg["prompt"], seg["duration_sec"]
+        else:
+            script = req.script
+            if not script.strip():
+                _save(job_id, status="writing", message=f"正在编写第 {i+1} 条剧本")
+                with _writer:
+                    script = m1.generate_script(theme, instance_uuid=uid, entries=entries,
+                                                duration=req.duration_sec, ratio=req.aspect_ratio)
+            duration = req.duration_sec or m1.parse_script_to_segments(script)["duration_sec"]
+        plans.append({"script": cast.bind(script, entries, getattr(req, "outline", theme)),
+                      "duration_sec": duration})
+    _save(job_id, plans=plans)
+
+
+def _resume_url(uid, job):
+    if uid == "direct":
+        if not config.COMFYUI_BASE_URL or _url_hash(config.COMFYUI_BASE_URL) != job.get("direct_id"):
+            raise RuntimeError("原 ComfyUI 地址已变化，未提交任务，请切回原配置")
+        return config.COMFYUI_BASE_URL
+    cloud = ac.AutoDLClient()
+    if cloud.get_status(uid) != "running":
+        raise RuntimeError("原实例未运行，未自动开机，请核对控制台")
+    return cloud.probe(uid)
+
+
+def _url_hash(url):
+    return hashlib.sha256(url.rstrip("/").encode()).hexdigest()
 
 
 def _pipeline(job_id, job):
@@ -610,57 +1023,137 @@ def _pipeline(job_id, job):
     req = (StoryGenerateRequest if story else GenerateRequest)(**job["request"])
     total, paths = job["total"], list(job["segment_paths"])
     uid = job.get("instance_uuid")
+    entries = job.get("cast", [])
     if len(paths) < total:
+        # Write before billing, except when the writer itself needs the selected instance.
+        needs_writing = req.auto_plan if story else not req.script.strip()
+        if not job.get("plans") and (not needs_writing or writer.provider() != "autodl"):
+            _make_plans(job_id, job, req, entries)
         _save(job_id, status="booting", message="正在确认实例状态")
         if uid:
-            # 恢复只能连接原实例，不重新开机，也不重新选择其他卡。
-            cloud = ac.AutoDLClient()
-            if cloud.get_status(uid) != "running":
-                raise RuntimeError("原实例未运行，未自动开机，请核对控制台")
-            url = cloud.probe(uid)
+            url = _resume_url(uid, job)
         else:
-            result = _select()
+            result = _select(on_target=lambda value, confirmed: _save(
+                job_id, startup_target=value, startup_confirmed=confirmed,
+                message="等待目标实例的视频服务就绪" if confirmed else "开机响应不确定，请核对控制台"))
             uid, url = result["uuid"], result["comfyui_url"]
-            _save(job_id, instance_uuid=uid)
+            _save(job_id, instance_uuid=uid, direct_id=_url_hash(url) if uid == "direct" else None)
+        if not job.get("plans"):
+            _make_plans(job_id, job, req, entries, uid)
         client = m3.ComfyUIClient(url)
+        if story and not job.get("links"):
+            links = _links(req)
+            if "motion" in links or "auto" in links:
+                available = m3.supports_motion(client)
+                if "motion" in links and not available:
+                    raise ValueError("服务缺少 H3 运动衔接节点，未提交。可改用尾帧衔接。")
+                strategy = ("motion" if available else "frame" if
+                            m3.frame_available(sum(c["picture"] is not None for c in entries)) else "cut")
+                links = _links(req, strategy)
+            _save(job_id, links=links)
 
     for i in range(len(paths), total):
         pid = job.get("prompt_id")
         path = str(Path(config.OUTPUTS_DIR) / f"{job_id}_seg{i+1:02d}.mp4")
+        if not pid and job.get("submitting"):
+            if not job.get("client_id"):
+                raise m3.SubmissionUnknown("无法确认旧任务编号，请手动检查队列")
+            pid = client.find_submission(job["client_id"])
+            _save(job_id, prompt_id=pid, prompt_ids=job["prompt_ids"] + [pid], submitting=False)
         if not pid:
+            template = m3.load_workflow_template()
+            if job.get("workflow_id") and profiles.signature(template, m3._bindings()) != job["workflow_id"]:
+                raise ValueError("工作流已改变，未提交新分段。请恢复原模板及映射再继续。")
             if "uploaded" not in job:
                 _save(job_id, status="uploading", message="正在核对画幅和参考图")
+                current, local = _check_inputs(req)
+                if entries != current:
+                    raise ValueError("排队期间角色或参考图已修改，未提交")
                 ratio = client.resolve_aspect(req.aspect_ratio)
-                images = [m3.upload_image_to_server(client, p) for p in _reference_paths(req)]
-                _save(job_id, uploaded=images, ratio=ratio)
+                models = profiles.resolve_wan_models(template, client) if profiles.selected() == "wan22" else {}
+                images = [m3.upload_image_to_server(client, p) for p in local]
+                _save(job_id, uploaded=images, ratio=ratio, models=models)
+            images = list(job["uploaded"])
+            plan = job["plans"][i]
+            script = plan["script"]
+            if story and job["links"][i] == "frame":
+                _save(job_id, status="uploading", message=f"将第 {i} 段的尾帧带入下一镜")
+                frame_path = module4.end_frame(paths[-1])
+                frame = m3.upload_image_to_server(client, frame_path)
+                if profiles.selected() == "wan22":
+                    images = [frame]
+                else:
+                    images.append(frame)
+                    script = m1.attach_start_frame(script, len(images))
+            item = m2.build_item(script, plan["duration_sec"], images)
+            item.update(aspect_ratio=job["ratio"], quality=req.quality, seed=job.get("seed", 1) + i)
+            item["models"] = job.get("models", {})
+            workflow = m3.inject_prompt(template, item)
             if story:
-                seg = req.segments[i]
-                script, duration = seg["prompt"], seg["duration_sec"]
-            else:
-                script = req.script
-                if not script.strip():
-                    _save(job_id, status="writing", message="正在编剧")
-                    with _writer:
-                        script = m1.generate_script(job["themes"][i], len(job["uploaded"]),
-                            instance_uuid=uid, kinds=[r.get("kind", "char") for r in req.ref_images],
-                            duration=req.duration_sec)
-                duration = req.duration_sec or m1.parse_script_to_segments(script)["duration_sec"]
-            item = m2.build_item(script, duration, job["uploaded"])
-            workflow = m3.inject_prompt(m3.load_workflow_template(), dict(item, aspect_ratio=job["ratio"]))
-            _save(job_id, status="generating", submitting=True, message=f"正在提交第 {i+1}/{total} 段")
-            pid = client._post_prompt(workflow)
+                links = job["links"]
+                workflow = m3.with_motion(workflow, job_id, i, load=links[i] == "motion",
+                                          save=i+1 < total and links[i+1] == "motion")
+            marker = uuid.uuid4().hex
+            _save(job_id, status="generating", submitting=True, client_id=marker,
+                  current_prompt=script, message=f"正在提交第 {i+1}/{total} 段")
+            pid = client._post_prompt(workflow, client_id=marker)
             _save(job_id, prompt_id=pid, prompt_ids=job["prompt_ids"] + [pid], submitting=False)
-        _save(job_id, status="generating", message=f"正在取回第 {i+1}/{total} 段")
+        _save(job_id, status="generating", message=f"GPU 生成与下载 · 第 {i+1}/{total} 段")
         client.resume_one(pid, path)
+        clip = module4.inspect_clip(path)
         paths.append(path)
         subs = list(job["subs"])
         subs[i] = dict(subs[i], status="done", message="完成", output_path=path)
-        _save(job_id, segment_paths=list(paths), subs=subs, prompt_id=None)
+        clip.update(prompt_id=pid, prompt=job.get("current_prompt", ""))
+        _save(job_id, segment_paths=list(paths), subs=subs, prompt_id=None,
+              clips=job.get("clips", []) + [clip])
     output = paths[-1]
-    if story:
-        _save(job_id, status="compositing", message="分段已保存，正在本地拼接")
-        output = module4.concat_shots(paths, str(Path(config.FINAL_DIR) / f"故事_{job_id}.mp4"))
-    _save(job_id, status="done", message="成片已保存", output_path=output)
+    if story or (req.exact_aspect and total == 1):
+        _save(job_id, status="compositing", message="原片已保存，正在本地合成")
+        label = "故事" if story else "单片"
+        output = module4.concat_shots(paths, str(Path(config.FINAL_DIR) / f"{label}_{job_id}.mp4"),
+                                      ratio=req.aspect_ratio if req.exact_aspect else None,
+                                      clips=job.get("clips"))
+        stats = module4.inspect_clip(output)
+    else:
+        stats = job["clips"][-1].copy()
+    stats.pop("prompt", None)
+    message = "成片已保存"
+    if not module4.matches_aspect(stats, req.aspect_ratio):
+        message += "，实际画幅与选择有差异，请核对"
+    _save(job_id, status="done", message=message, output_path=output, media=stats,
+          completed_at=time.time())
+
+
+@app.get("/api/jobs")
+def job_history():
+    """Local, newest first. URLs for private media use the job identifier, never a client path."""
+    with _jobs_lock:
+        rows = sorted(_jobs.items(), key=lambda pair: pair[1].get("started_at", 0), reverse=True)
+        return {"jobs": [{
+            "job_id": key, "status": job["status"], "mode": job["mode"],
+            "started_at": job["started_at"], "total": job["total"],
+            "completed": len(job.get("segment_paths", [])), "media": job.get("media"),
+            "soundtrack_count": len(job.get("soundtracks", [])),
+            "title": (job.get("display_title") or job.get("story", {}).get("story_title") or job["request"].get("outline") or
+                      job["request"].get("theme") or job["themes"][0])[:100]
+        } for key, job in rows[:100]]}
+
+
+class Title(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+
+
+@app.put("/api/jobs/{job_id}/title")
+def update_title(job_id: str, req: Title):
+    with _jobs_lock:
+        if job_id not in _jobs:
+            raise HTTPException(404, "任务不存在")
+        title = " ".join(req.title.split())
+        if not title:
+            raise HTTPException(400, "请填写作品名")
+        _save(job_id, display_title=title)
+        return {"title": title}
 
 
 @app.get("/api/generate/{job_id}")
@@ -669,11 +1162,56 @@ def generate_status(job_id: str):
         job = _jobs.get(job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
-        return {**job["request"], **{k: v for k, v in job.items() if k != "request"}}
+        return {**job["request"], **{k: v for k, v in job.items() if k != "request"},
+                "cast_id": cast.fingerprint(job["cast"]) if job.get("cast") else "",
+                "can_retry_start": _can_restart(job)}
+
+
+def _video_file(path):
+    if not path:
+        raise HTTPException(404, "视频尚未就绪")
+    file = Path(path)
+    if (file.resolve().parent not in {Path(config.OUTPUTS_DIR).resolve(), Path(config.FINAL_DIR).resolve()}
+            or file.suffix.lower() != ".mp4" or not file.is_file() or file.is_symlink()):
+        raise HTTPException(404, "未找到本机视频，请检查原片和成片目录")
+    return FileResponse(file, media_type="video/mp4")
+
+
+@app.post("/api/generate/{job_id}/soundtrack")
+def soundtrack(job_id: str, file: UploadFile = File(...)):
+    """Perform a local-only edit. Preserve the source and every previous edition."""
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job or job["status"] != "done":
+            raise HTTPException(409, "成片就绪后才能更换配乐")
+        source = _video_file(job.get("output_path")).path
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in module4.AUDIO_FORMATS:
+        raise HTTPException(400, "请选择 WAV、MP3、M4A 或 FLAC 音频")
+    try:
+        with _postproduction, tempfile.TemporaryDirectory(dir=config.UPLOAD_DIR) as tmp:
+            track = Path(tmp) / ("audio" + suffix)
+            _save_upload(file, track, audio=True)
+            key = hashlib.sha256(track.read_bytes()).hexdigest()
+            with _jobs_lock:
+                existing = next((s for s in job.get("soundtracks", []) if s["sha256"] == key), None)
+                if existing and Path(existing["path"]).is_file():
+                    return existing
+            edition = uuid.uuid4().hex
+            target = Path(config.FINAL_DIR) / f"配乐_{job_id}_{edition}.mp4"
+            stats = module4.replace_audio(source, track, target)
+            with _jobs_lock:
+                record = {"id": edition, "path": str(target), "media": stats, "sha256": key}
+                _save(job_id, soundtracks=[*job.get("soundtracks", []), record])
+        return record
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(500, "本地配乐保存失败，请检查磁盘空间和写入权限") from e
 
 
 @app.get("/api/video/{job_id}")
-def download_video(job_id: str, index: int = None):
+def download_video(job_id: str, index: int = None, edition: str = ""):
     """下载/预览成片。批量任务可用 ?index=N 指定子任务（0 起），默认取最后完成的。"""
     with _jobs_lock:
         job = _jobs.get(job_id)
@@ -681,7 +1219,11 @@ def download_video(job_id: str, index: int = None):
         raise HTTPException(status_code=404, detail="任务不存在")
 
     path = None
-    if index is not None:
+    if edition:
+        if index is not None:
+            raise HTTPException(400, "配乐版不提供分段索引")
+        path = next((s["path"] for s in job.get("soundtracks", []) if s["id"] == edition), None)
+    elif index is not None:
         subs = job.get("subs") or []
         if 0 <= index < len(subs):
             path = subs[index]["output_path"]
@@ -690,7 +1232,7 @@ def download_video(job_id: str, index: int = None):
 
     if not path or not os.path.exists(path):
         raise HTTPException(status_code=404, detail="成片尚未就绪")
-    return FileResponse(path, media_type="video/mp4")
+    return _video_file(path)
 
 
 @app.get("/api/story/segment/{job_id}")
@@ -707,17 +1249,17 @@ def story_segment_video(job_id: str, index: int = 0):
     path = seg_paths[index]
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="分段文件不存在")
-    return FileResponse(path, media_type="video/mp4")
+    return _video_file(path)
 
 
 # ============ 前端页面托管 ============
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(config.BASE_DIR, "static", "index.html"))
+    return FileResponse(os.path.join(config.PROJECT_DIR, "static", "index.html"))
 
 
 # 静态资源（js/css）
-static_dir = os.path.join(config.BASE_DIR, "static")
+static_dir = os.path.join(config.PROJECT_DIR, "static")
 if os.path.isdir(static_dir):
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
 

@@ -26,8 +26,8 @@ uploads/
 角色仓库/
 
 # 调试临时文件
-_*.py
-_*.txt
+/_*.py
+/_*.txt
 
 # 阶段 A 联调脚本（含硬编码实例地址，仅供开发者参考，不入库）
 read_history.py
@@ -46,3 +46,15 @@ Thumbs.db
 .env.*
 !.env.example
 *.bundle
+
+# 本地编剧模型、运行库和联调素材
+/.local/
+*.gguf
+*.part
+
+# 验证工具临时文件
+.pytest_cache/
+.ruff_cache/
+.coverage
+.venv-*/
+*.log
