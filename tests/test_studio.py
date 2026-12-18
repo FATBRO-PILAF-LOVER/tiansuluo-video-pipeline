@@ -1,10 +1,48 @@
 """Local editing, writer fallback, and the single-user HTTP boundary."""
 from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+from urllib.parse import urlsplit
 from tests.support import Isolated, sample, media, config, s, Path, patch, subprocess
+import main
+import start
 import writer
 
 
 class Studio(Isolated):
+    def test_cli_preview_only_uses_the_selected_actor(self):
+        ref = self.actor()
+        api = self.api
+        calls = []
+
+        class Local:
+            @staticmethod
+            def request(method, url, json, allow_redirects, timeout):
+                calls.append((method, urlsplit(url).path))
+                return api.request(method, urlsplit(url).path, json=json)
+
+        args = main.arguments(["在风里轻轻转圈", "--character", ref["folder"]])
+        data = main.execute(args, Local())
+        self.assertIn("白色围巾", data["script"])
+        self.assertIn("<Picture 1>", data["script"])
+        self.assertEqual(calls, [("GET", "/api/characters"), ("POST", "/api/prompt/preview")])
+        self.assertFalse(s._jobs)
+
+    def test_launcher_loopback_and_bounded_exit(self):
+        client, runner = MagicMock(), MagicMock()
+        client.get.side_effect = start.requests.ConnectionError()
+        runner.started = True
+        with patch.object(start, "requests", SimpleNamespace(Session=MagicMock(return_value=client),
+                          ConnectionError=start.requests.ConnectionError)), \
+                patch.object(start.uvicorn, "Server", return_value=runner) as made, \
+                patch("builtins.print"), patch.object(start.os, "chdir"):
+            client.__enter__.return_value = client
+            start.launch(8011, False)
+        conf = made.call_args.args[0]
+        self.assertEqual((conf.host, conf.port, conf.workers), ("127.0.0.1", 8011, 1))
+        self.assertEqual(conf.timeout_graceful_shutdown, 15)
+        runner.run.assert_called_once()
+
     def test_browser_boundary(self):
         self.assertEqual(self.api.get("/", headers={"Host": "random.invalid"}).status_code, 400)
         for headers in ({"Origin": "https://other.invalid"}, {"Origin": "null"},
