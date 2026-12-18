@@ -1,6 +1,6 @@
 # 天素罗视频工作台
 
-**v2.0.0-rc.2** · 本机运行的单用户视频工作台。输入一句创意，选角色，做一条视频，或者把同一故事拆成多段再合成 MP4。可先看分镜，也可一键成片。
+**v2.0.0-rc.3** · 本机运行的单用户视频工作台。输入一句创意，选角色，做一条视频，或者把同一故事拆成多段再合成 MP4。可先看分镜，也可一键成片。
 
 | 你想做什么 | 最少需要什么 |
 | --- | --- |
@@ -14,10 +14,12 @@
 
 需要 Python 3.10 及以上版本。推荐 64 位 Python 3.13。Windows 下将源码完整解压到可写目录，**双击 [start.bat](start.bat)**。首次会在项目里建立 `.venv` 并联网安装 Python 依赖。启动后访问 [本机工作台](http://127.0.0.1:8000/)，保留终端窗口。直接打开 HTML 会显示启动指引。
 
+首次安装后想先跑自检，可以在项目根目录执行 `.\start.bat --check`。该命令也能自动创建虚拟环境和安装依赖，自检完成后会退出。
+
 也可以在项目根目录手动安装。已有环境升级时请先装新版依赖。
 
 ```powershell
-py -3 -m venv .venv
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe doctor.py
 .\.venv\Scripts\python.exe start.py
