@@ -2,7 +2,7 @@
 import json
 import os
 from unittest.mock import MagicMock, patch
-from tests.support import Isolated, requests, video
+from tests.support import Isolated, requests, video, s, FakeRemote, sample
 import local_files
 
 
@@ -35,6 +35,80 @@ class CheckpointTests(Isolated):
                 local_files.save_json(path, {"id": "new"})
         self.assertEqual(json.loads(path.read_text()), {"id": "keep"})
         self.assertFalse(list(self.root.glob("*.tmp")))
+
+
+class StorageRecovery(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.key = "a"*32
+        self.url = "/api/generate"
+        self.body = {"theme":"纸船","script":"纸船向前漂浮","request_id":self.key}
+        self.remote = FakeRemote([sample(self.root/"blue.mp4","blue")])
+        self.swap(requests.Session, "request", self.remote.request)
+
+    def block_after(self, ready):
+        # Simulate a volume remaining unavailable until the operator fixes it.
+        blocked = False
+
+        def write(path, row):
+            nonlocal blocked
+            blocked = blocked or ready(row)
+            if blocked:
+                raise PermissionError("private directory")
+            local_files.save_json(path,row)
+
+        return patch.object(s,"save_json",side_effect=write)
+
+    def test_initial_failure_never_creates_a_ghost_job(self):
+        with self.block_after(lambda row: True):
+            r = self.api.post(self.url,json=self.body)
+            self.assertEqual(r.status_code,507)
+            self.assertEqual(r.json()["code"],"checkpoint_failed")
+            self.assertNotIn("private directory",r.text)
+        self.assertFalse(s._jobs)
+        self.assertFalse(self.remote.posts)
+        self.assertFalse(s.watchdog._active_jobs)
+        self.assertEqual(self.api.post(self.url,json=self.body).status_code,200)
+        self.wait_job(self.key,"done")
+        self.assertEqual(len(self.remote.posts),1)
+
+    def test_failure_before_post_never_submits_or_claims_unknown(self):
+        with self.block_after(lambda row: row.get("submitting")):
+            self.api.post(self.url,json=self.body)
+            job = self.wait_job(self.key,"failed")
+        self.assertTrue(job["storage_error"])
+        self.assertFalse(job.get("submitting"))
+        self.assertFalse(self.remote.posts)
+        self.assertFalse(s._protected("direct"))
+
+    def test_receipt_survives_storage_failure_until_resume(self):
+        with self.block_after(lambda row: row.get("prompt_id")):
+            self.api.post(self.url,json=self.body)
+            job = self.wait_job(self.key,"paused")
+            self.assertTrue(job["storage_error"])
+            self.assertEqual(job["prompt_id"],"pid-1")
+            self.assertTrue(s._protected("direct"))
+            self.assertEqual(self.api.post(f"{self.url}/{self.key}/resume").status_code,507)
+            self.assertEqual(s._jobs[self.key]["status"],"paused")
+        self.assertEqual(self.api.post(f"{self.url}/{self.key}/resume").status_code,200)
+        done = self.wait_job(self.key,"done")
+        self.assertFalse(done.get("storage_error"))
+        self.assertEqual(done["prompt_ids"],["pid-1"])
+        self.assertEqual(len(self.remote.posts),1)
+
+    def test_restart_uses_durable_pre_submission_marker(self):
+        with self.block_after(lambda row: row.get("prompt_id")):
+            self.api.post(self.url,json=self.body)
+            self.wait_job(self.key,"paused")
+        s._jobs.clear()
+        s._restore_jobs()
+        self.assertEqual(s._jobs[self.key]["status"],"unknown")
+        self.assertTrue(s._protected("direct"))
+        self.assertEqual(self.api.post(f"{self.url}/{self.key}/resume").status_code,200)
+        done = self.wait_job(self.key,"done")
+        self.assertEqual(done["recovered"],[1])
+        self.assertEqual(done["prompt_ids"],["pid-1"])
+        self.assertEqual(len(self.remote.posts),1)
 
 
 class ReadTests(Isolated):

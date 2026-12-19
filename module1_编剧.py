@@ -58,10 +58,10 @@ def _parse_plan(raw, count):
 
 _DIRECTOR = """You direct short original films with visually distinct, causal beats. Output a single valid JSON object only.
 The user supplies a theme, a cast and a timeline. Preserve the cast exactly. The same character may appear at several angles on one reference sheet. Show one copy per character. Respect the physical limits in the description.
-Plan the whole arc BEFORE writing the shots. Each segment must advance the plot with a new visible event. Reserve the biggest action for the assigned climax, then show its consequence. Never resolve the story early. Never pad time by repeating a reaction. Follow the specified sequence.
-Keep each prop and each character physically separate. Keep the full face and the important prop inside the frame. Preserve the same side of the action axis across continuous shots. Do not reveal the result of a later event in the setting, the object description or an earlier shot. The last shot must contain a new visible consequence, not a freeze frame. Describe one camera movement at most per shot.
+Use the exact order, actor, cause and number of events in the story. Every requested one-time action belongs to ONE segment in the entire film. When it is over, describe only its settled result. A change of framing, distance or point of view can advance the story without adding another action. Keep the cast's physical capabilities separate from the actual plot.
+Keep each prop and each character physically separate unless the story requires contact. Keep the full face and the important prop inside the frame. Preserve the same side of the action axis across continuous shots. Do not reveal a later result in the setting, object description or earlier shots. Describe one camera movement at most per shot.
 Write only title and summary in simplified Chinese. All visual instructions in concise English.
-Fields: title, setting (static location, style, light and colors only), motif (describe only object appearance, material and relative size, never a fixed position), start_frame (composition immediately BEFORE the first action), segments (an array in order).
+Fields: title, setting (permanent location and visual style only), motif (unchanging shape, material and relative size only), start_frame (composition immediately BEFORE the first action), segments (an array in order).
 Each segment must have summary (one sentence in Chinese), action (one continuous clear action with cause and effect, 25–50 English words), camera (a shot size and one natural movement), end_frame (exact visible positions of subject and object needed for the next shot), sound (synced sound effects).
 Use <Subject 1> etc for referenced subjects in the English fields. Use the exact supplied name in Chinese summaries. No direct Picture tags. No scene titles, frame borders or subtitles. Honor requested speech and language. Otherwise no dialogue. Each clip begins exactly where the previous clip ended. Write actions as successive changes in position, scale, direction or light. One key action per clip. If an object changes size or position, the end_frame must show its new state and the next clip must respect this. End by showing the final result already achieved in a wider composition. Avoid conflicting camera directions."""
 
@@ -71,10 +71,22 @@ def _arc(count):
         return ["One complete action, visible reaction and a natural ending."]
     if count == 2:
         return ["Setup and discovery, still unresolved.", "Take action, resolve and show the consequence."]
-    return (["Reveal the setting and goal. Discovery only, no solution yet."]
-            + ["A distinct new attempt or obstacle. The goal is still out of reach. End immediately BEFORE the next change." for _ in range(count-3)]
-            + ["Climax: show the requested cause and its first visible effect. Keep the original actor and trigger.",
-               "Payoff: show a visible consequence and a new physical reaction. Do not repeat the climax or reset."])
+    return (["Establish the starting state. Show the first movement in the story."]
+            + ["Advance toward the trigger. Show a new intermediate state, keeping the outcome pending." for _ in range(count-3)]
+            + ["Show the trigger and its direct effect. Reserve the final reaction for the next clip.",
+               "Show the requested final reaction exactly once. If it already happened, pull back to reveal its result instead."])
+
+
+def timeline_cues(cues, count):
+    """Keep empty slots in place. A cue belongs to one shot, never the entire film."""
+    if not cues:
+        return []
+    if not isinstance(cues, list) or len(cues) != count or any(not isinstance(c, str) for c in cues):
+        raise ValueError("指定剧情需要与分段数量一致，留空的段落由编剧补全")
+    lines = [" ".join(c.split()) for c in cues]
+    if any(len(c) > 160 for c in lines):
+        raise ValueError("每段指定剧情最多 160 个字，请保留关键动作或画面")
+    return lines if any(lines) else []
 
 
 def _is_default_subject(row):
@@ -96,7 +108,29 @@ def _align_actions(plan, definitions):
     return changes
 
 
-def _draft(theme, entries, count, seconds, ratio, instance_uuid):
+def _finished_segments(text):
+    """Count only fully decoded segment objects, including when text contains braces."""
+    match = re.search(r'(?<!\\)"segments"\s*:\s*\[', text)
+    if not match:
+        return 0
+    data, n = text[match.end():].lstrip(), 0
+    decoder = json.JSONDecoder()
+    while data.startswith("{"):
+        try:
+            item, end = decoder.raw_decode(data)
+        except ValueError:
+            break
+        if not isinstance(item, dict) or not item.get("action"):
+            break
+        n += 1
+        data = data[end:].lstrip()
+        if not data.startswith(","):
+            break
+        data = data[1:].lstrip()
+    return n
+
+
+def _draft(theme, entries, count, seconds, ratio, instance_uuid, cues=None, progress=None):
     rows = cast.definitions(entries, theme)
     system = _DIRECTOR
     if any(_is_default_subject(row) for row in rows):
@@ -107,15 +141,29 @@ def _draft(theme, entries, count, seconds, ratio, instance_uuid):
                    "setting 和 motif 只写不变的环境与材质，不写会变化的亮灭、开合、姿态或位置。"
                    "在 start_frame 明确故事起点。触发前的每个 end_frame 都必须保持原状态，"
                    "不能提前出现结果。summary、action 与 end_frame 必须相符。"
-                   "严格按主题指定的因果关系拍摄。若主角只是观察者，保持距离，不能主动碰触道具或改变事件的原因。")
+                   "用能看见的材质、颜色和位置写清当前状态，避免提前写出变化后的形态。"
+                   "若主角只是观察者，保持距离，不能主动碰触道具或改变事件的原因。"
+                   "主题中‘一次’‘一下’指整部影片只发生一次。最后的反应留到最后一段，之前只铺垫。"
+                   "上一段做过的动作在下一段只描述完成后的静态姿势。若原文有指定分段，严格按指定分段。"
+                   "‘最后’发生的事件只在末段出现。谁在前、谁跟随、谁触发变化都要与主题一致。")
+    arc = _arc(count)
+    if cues:
+        system += ("\n时间表中标有【指定】的分段按用户规定执行，优先于一般叙事节奏。"
+                   "其余分段只补足过渡，不能提前、重复或撤销指定事件。")
+        arc = ["【指定】" + cue if cue else "Bridge the specified shots in chronological order."
+               for cue in cues]
     user = json.dumps({
         "story_idea": theme,
         "cast_and_location": rows,
-        "timeline": {str(i): task for i, task in enumerate(_arc(count), 1)},
-        "continuity": "Keep the cause, actor and order in story_idea. Never invent contact, pushing or impacts. No added effects.",
+        "timeline": {str(i): task for i, task in enumerate(arc, 1)},
+        "continuity": "Follow the user's specified timing first. Describe the result of each event only after it happens. No invented contact, impacts or extra reactions.",
         "delivery": f"{count} clips, {seconds}s each, {ratio}. Chinese titles and summaries. All other fields in English.",
     }, ensure_ascii=False)
-    raw = writer.complete(system, user, instance_uuid=instance_uuid, schema=_schema(count))
+    def on_text(text):
+        progress(len(text), min(count, _finished_segments(text)))
+
+    raw = writer.complete(system, user, instance_uuid=instance_uuid, schema=_schema(count),
+                          on_text=on_text if progress else None)
     plan = _parse_plan(raw, count)
     fixes = _align_actions(plan, rows)
     return {**_render(plan, rows, seconds, ratio), "adjustments": fixes}
@@ -163,18 +211,18 @@ None, natural synchronous sound only."""
 
 
 def generate_script(theme, ref_image_count=0, *, kinds=None, instance_uuid=None,
-                    duration=None, entries=None, ratio="9:16"):
+                    duration=None, entries=None, ratio="9:16", progress=None):
     if entries is None:
         entries = cast.for_count(ref_image_count, kinds)
     duration = duration or config.TOTAL_DURATION_MIN
     if not 1 <= duration <= config.TOTAL_DURATION_MAX:
         raise ValueError(f"单片时长必须在 1–{config.TOTAL_DURATION_MAX} 秒间")
-    result = _draft(theme, entries, 1, duration, ratio, instance_uuid)
+    result = _draft(theme, entries, 1, duration, ratio, instance_uuid, progress=progress)
     return result["segments"][0]["prompt"]
 
 
 def generate_story_segments(outline, ref_image_count=0, *, kinds=None, instance_uuid=None,
-                            entries=None, count=3, seconds=6, ratio="9:16"):
+                            entries=None, count=3, seconds=6, ratio="9:16", cues=None, progress=None):
     if entries is None:
         entries = cast.for_count(ref_image_count, kinds)
     if not config.STORY_SEGMENT_MIN <= count <= config.STORY_SEGMENT_MAX:
@@ -183,7 +231,8 @@ def generate_story_segments(outline, ref_image_count=0, *, kinds=None, instance_
         raise ValueError("每段需要 4–10 秒")
     if count * seconds > config.STORY_TOTAL_DURATION_MAX:
         raise ValueError("故事总时长不能超过 48 秒")
-    result = _draft(outline, entries, count, seconds, ratio, instance_uuid)
+    cues = timeline_cues(cues, count)
+    result = _draft(outline, entries, count, seconds, ratio, instance_uuid, cues, progress)
     validate_segments(result["segments"])
     return result
 

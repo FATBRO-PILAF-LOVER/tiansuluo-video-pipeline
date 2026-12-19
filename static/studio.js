@@ -11,6 +11,7 @@ const icons = {
   wand:'m14 5 5 5L7 22l-5-5L14 5Zm-4 4 5 5M5 2v5M2.5 4.5h5M20 15v6m-3-3h6',
   play:'M5 4a1 1 0 0 1 1.5-.9l14 8a1 1 0 0 1 0 1.8l-14 8A1 1 0 0 1 5 20Z',
   download:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
+  upload:'M12 16V3m-5 5 5-5 5 5M4 16v4h16v-4',
   edit:'m3 21 5-1L21 7l-4-4L4 16zM14 6l4 4', refresh:'M3 11a9 9 0 1 1 2.7 7M3 4v7h7',
   eye:'M2 12c5-10 15-10 20 0-5 10-15 10-20 0ZM12 9a3 3 0 1 0 .01 0',
   help:'M12 2a10 10 0 1 0 .1 0M9 9a3 3 0 1 1 4 2.9c-.8.3-1 1-1 2.1M12 17h.01',
@@ -101,7 +102,7 @@ const key='tssl.studio.v2.';
 const jobKey=i=>'tssl.job.'+i;
 const fresh=i=>({
   i,mode:'single',text:'',ratio:'9:16',duration:6,count:4,seconds:5,quality:'standard',
-  refs:[],transition:'auto',shutdown:true,review:null,raw:false,jobId:null,job:null,source:null,
+  refs:[],cues:[],transition:'auto',shutdown:true,review:null,raw:false,jobId:null,job:null,source:null,
   request:null,writing:false,polling:false,selected:-1,error:''
 });
 function restore(i){
@@ -125,8 +126,13 @@ const terminal=status=>['done','failed','unknown','paused'].includes(status);
 const busy=t=>t.writing||!!(t.jobId&&(!t.job||!terminal(t.job.status)));
 const currentReview=t=>t.review?.signature===signature(t)?t.review:null;
 const complete=t=>t.job?.status==='done';
+function activeCues(t){
+  if(!isStory(t))return [];
+  const values=Array.from({length:t.count},(_,i)=>(t.cues?.[i]||'').trim());
+  return values.some(Boolean)?values:[];
+}
 function signature(t){
-  return JSON.stringify([t.mode,t.text.trim(),t.ratio,isStory(t)?[t.count,t.seconds]:t.duration,
+  return JSON.stringify([t.mode,t.text.trim(),t.ratio,isStory(t)?[t.count,t.seconds,...activeCues(t)]:t.duration,
     t.refs.map(r=>[r,characters.find(c=>c.folder===r.folder)?.name,characters.find(c=>c.folder===r.folder)?.description])]);
 }
 async function api(path,body,method,deadline=30000){
@@ -142,7 +148,7 @@ async function api(path,body,method,deadline=30000){
       const info=data?.detail;
       const message=Array.isArray(info)?info.map(item=>item.loc.slice(1).join('.')+' '+item.msg).join('，'):info;
       const err=new Error(message||'工作台暂时无法连接（HTTP '+res.status+'）');
-      err.status=res.status;throw err;
+      err.status=res.status;err.code=data?.code;throw err;
     }
     return data;
   }catch(e){
@@ -158,13 +164,13 @@ function reset(t,keep=false){
   if(keep){
     Object.assign(clean,{mode:t.mode,text:t.text,ratio:t.ratio,duration:t.duration,refs:t.refs,
       count:t.count,seconds:t.seconds,quality:t.quality,transition:t.transition,shutdown:t.shutdown,
-      review:t.review,raw:t.raw});
+      review:t.review,raw:t.raw,cues:t.cues});
   }
   drafts[t.i]=clean;save(clean);render();
 }
 function newDraft(){
   const t=task();
-  const empty=drafts.find(d=>!d.jobId&&!d.writing&&!d.text&&!d.refs.length);
+  const empty=drafts.find(d=>!d.jobId&&!d.writing&&!d.text&&!d.refs.length&&!d.cues?.some(Boolean));
   if(empty){switchTab(empty.i);$('idea')?.focus();return;}
   if(busy(t))return notice('当前草稿在处理中，请切换到其他草稿。');
   confirmDialog('新建草稿','将清空当前草稿的输入。已提交任务及视频仍在作品记录里。','新建',()=>{close();reset(t);});
@@ -306,23 +312,180 @@ function renderRefs(t){
 function base(t){return {ref_images:t.refs,aspect_ratio:t.ratio};}
 async function preview(t){
   const review=currentReview(t);
+  if(review?.segments){
+    const board=await api('story/review',boardData(t,review));
+    if(t!==task()||currentReview(t)!==review)return;
+    const tabs=h('div','chips'),content=stack();
+    const select=i=>{
+      [...tabs.children].forEach((b,n)=>pressed(b,n===i));
+      const shot=board.segments[i];
+      content.replaceChildren(h('h3','',shot.summary||'第 '+(i+1)+' 段'),
+        p(shot.duration_sec+' 秒 · '+(shot.cut||!i?'独立开场':'按所选转场衔接')),
+        h('pre','',shot.prompt));
+    };
+    board.segments.forEach((_,i)=>tabs.append(button('第 '+(i+1)+' 段',()=>select(i),'tiny')));
+    select(0);
+    modal('逐段预览',p('已按当前角色资料核对各段文字。运动衔接、实际尾帧和工作流格式会在生成时处理。'),
+      tabs,content,button('返回创作',close,'strong'));
+    return;
+  }
   const first=review?.script||review?.segments?.[0].prompt;
   const data=await api('prompt/preview',{...base(t),theme:t.text||'在这里填写你的创意',script:first||t.text||'在这里填写你的创意',cast_id:review?.cast_id||''});
-  modal('提示词预览',p(review?.segments?'以下为第一段。后续段落会使用相同的角色资料，衔接信息在生成时加入。':
-    first?'这是按当前角色资料核对后的剧本。':'这是直接用原文生成时实际使用的文字。编剧会读取相同的角色资料。'),
+  modal('提示词预览',p(first?'这是按当前角色资料核对后的剧本。':'这是直接用原文生成时实际使用的文字。编剧会读取相同的角色资料。'),
     h('pre','',data.script),button('返回创作',close,'strong'));
+}
+function boardData(t,review){
+  return {format:'tiansuluo.story.v1',story_title:review.story_title||'未命名故事',outline:t.text,
+    aspect_ratio:t.ratio,cast_id:review.cast_id||'',cues:activeCues(t),
+    ref_images:t.refs.map(({kind,folder,image})=>({kind:kind||'char',folder:folder||'',image:image||''})),
+    segments:review.segments.map((s,i)=>({id:i+1,duration_sec:s.duration_sec,summary:s.summary||'',
+      opening:s.opening||'',ending:s.ending||'',prompt:s.prompt,cut:!!s.cut}))};
+}
+async function exportBoard(t,review){
+  const board=await api('story/review',boardData(t,review));
+  const blob=new Blob([JSON.stringify(board,null,2)],{type:'application/json;charset=utf-8'});
+  if(blob.size>1024*1024)throw new Error('分镜超过 1 MB，请精简过长的文字后再保存。');
+  const href=URL.createObjectURL(blob),link=h('a');
+  link.href=href;
+  link.download='分镜_'+board.story_title.replace(/[^a-zA-Z0-9_\-\u3400-\u9fff]/g,'_').slice(0,48)+'.json';
+  document.body.append(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(href),30000);
+  notice('已请求下载分镜。文件含角色描述和提示词，不含图片、视频和密钥。');
+}
+function importBoard(t){
+  const picker=h('input','board-file');picker.type='file';picker.accept='.json,application/json';
+  picker.id='storyFile';
+  const read=button('读取并预览',async()=>{
+    const file=picker.files[0];
+    if(!file||file.size>1024*1024||!file.size)throw new Error('请选择 1 MB 以内的分镜 JSON。');
+    let data;
+    try{data=JSON.parse((await file.text()).replace(/^\uFEFF/,''));}
+    catch{throw new Error('无法读取 JSON，请使用工作台导出的分镜文件。');}
+    if(picker.files[0]===file)await reviewInput(data);
+  },'strong');
+  const sample=button('试用三段示例',async()=>{
+    await reviewInput(async()=>{
+      const res=await fetch('/static/river-story.json',{cache:'no-store'});
+      if(!res.ok)throw new Error('示例文件未找到，请检查工作台安装目录。');
+      return res.json();
+    });
+  },'outline');
+  async function reviewInput(input){
+    if(picker.disabled||!picker.isConnected)return;
+    picker.disabled=sample.disabled=read.disabled=true;
+    let board;
+    try{board=await api('story/review',typeof input==='function'?await input():input);}
+    finally{picker.disabled=sample.disabled=false;read.disabled=!picker.files.length;}
+    if(!picker.isConnected||!$('modal').open||t!==task())return;
+    const occupied=!!(t.text.trim()||t.review||t.refs.length||t.cues?.some(Boolean));
+    const empty=drafts.find(d=>!d.jobId&&!d.writing&&!d.text&&!d.refs.length&&!d.cues?.some(Boolean));
+    const target=occupied&&empty?empty:t;
+    const replacing=occupied&&target===t;
+    const snap=JSON.stringify(target);
+    const apply=button(replacing?'替换当前草稿':'载入草稿 '+(target.i+1),()=>{
+      if(drafts[target.i]!==target||target.jobId||target.writing||JSON.stringify(target)!==snap)
+        throw new Error('草稿状态已改变，请重新载入。');
+      const next=Object.assign(fresh(target.i),{mode:'story',text:board.outline,ratio:board.aspect_ratio,
+        refs:board.ref_images,count:board.segments.length,seconds:board.segments[0].duration_sec,cues:board.cues,
+        cuesOpen:false});
+      next.review={signature:signature(next),story_title:board.story_title,cast_id:board.cast_id,segments:board.segments};
+      save(next);drafts[target.i]=next;close();switchTab(target.i);
+      notice('分镜已载入。可直接修改或预览，尚未提交生成。');
+    },'strong');
+    modal('核对分镜',h('h3','',board.story_title),p(board.outline,'callout'),
+      p(board.segments.length+' 段 × '+board.segments[0].duration_sec+' 秒 · '+board.aspect_ratio+
+        ' · '+board.ref_images.length+' 个参考项已核对'),
+      ...board.segments.map((s,i)=>details('第 '+(i+1)+' 段 · '+s.summary,h('pre','',s.prompt))),
+      p(replacing?'没有空闲草稿。继续会替换当前未提交的内容，请先确认已保存。':
+        '只载入文字和本机参考项，不会调用编剧或启动算力。画质与转场恢复为默认值。',replacing?'warn':'note'),
+      row(button('取消',close,'outline'),apply));
+  }
+  read.disabled=true;picker.onchange=()=>{read.disabled=!picker.files.length;};
+  modal('导入分镜',p('选择工作台导出的 JSON。需要本机保留同一份角色资料和参考图。'),
+    field('分镜文件 · 最大 1 MB',picker),read,
+    p('还没有分镜？用《纸船过桥》试试预览和修改，无需安装编剧或连接算力。','callout'),sample);
+}
+// Only offer structured editing when the four generated lines are unambiguous.
+// Plain, imported or deeply edited prompts always keep the full-text editor.
+function shotFields(prompt){
+  const lines=prompt.split('\n'),parts={};
+  const markers={
+    summary:/^\[reference generation\] Create a \d+-second cinematic video, \d+:\d+\. /,
+    opening:/^Opening composition: /,action:/^Action: /,ending:/^Final composition: /
+  };
+  for(const [key,re] of Object.entries(markers)){
+    const positions=lines.map((line,i)=>re.test(line)?i:-1).filter(i=>i>=0);
+    if(positions.length!==1)return null;
+    const index=positions[0],prefix=lines[index].match(re)[0];
+    parts[key]={index,prefix,value:lines[index].slice(prefix.length).trim()};
+  }
+  return {lines,parts};
+}
+function editBeat(t,review,i){
+  const seg=review.segments[i],next=review.segments[i+1];
+  const src=shotFields(seg.prompt),following=next&&shotFields(next.prompt);
+  if(!src)return notice('当前提示词使用自定义格式，请在完整提示词里修改。');
+  const synced=!!(following&&!next.cut&&t.transition!=='cut'&&src.parts.ending.value&&
+    src.parts.ending.value===following.parts.opening.value&&next.opening===following.parts.opening.value);
+  let sync=synced;
+  const labels={summary:'分镜摘要',opening:'开场画面',action:'动作与先后顺序',ending:'收尾画面'};
+  const inputs={},fields=Object.entries(labels).map(([k,label])=>{
+    const el=area(src.parts[k].value,label,'请填写'+label,()=>{},'beat-input',k==='summary'?2:3);
+    inputs[k]=el;return field(label,el);
+  });
+  const apply=button('保存修改',()=>{
+    if(t!==task()||t.writing||t.jobId||currentReview(t)!==review||i<(t.source?.count||0))
+      throw new Error('草稿状态已变化，请重新打开分镜。');
+    const changes={},lines=src.lines.slice();
+    for(const [k,el] of Object.entries(inputs)){
+      const value=el.value.replace(/[\r\n]+/g,' ').trim(),item=src.parts[k];
+      if(!value)throw new Error('请填写'+labels[k]+'。');
+      if(value===item.value)continue;
+      lines[item.index]=item.prefix+value;
+      if(k!=='action')changes[k]=value;
+    }
+    if(sync&&changes.ending){
+      const opening=following.parts.opening;
+      following.lines[opening.index]=opening.prefix+changes.ending;
+      next.prompt=following.lines.join('\n');next.opening=changes.ending;
+    }
+    Object.assign(seg,changes,{prompt:lines.join('\n')});
+    save(t);close();render();
+    const item=$('editor').querySelectorAll('.shot')[i];
+    if(item){item.open=true;item.scrollIntoView({block:'nearest'});}
+    notice(sync&&changes.ending?'收尾画面已同步到下一段开场。':'已保存分镜修改。');
+  },'strong');
+  modal('调整第 '+(i+1)+' 段',p('只改当前提示词中的对应文字。角色资料、机位和声音保留，不重新编剧。'),
+    ...fields,synced?check('收尾变化时，同时更新下一段的开场画面',true,v=>{sync=v;}):
+      next?p('下一段为切镜、已独立修改或使用自定义格式，开场会保留。'):null,
+    h('div','row between beat-actions',button('取消',close,'outline'),apply));
 }
 function renderReview(t){
   if(!t.review)return null;
   const r=currentReview(t);
   const remove=()=>{t.review=null;t.source=null;save(t);render();};
-  if(!r)return h('div','warn',p('主题、参数或角色资料有改动，旧剧本已暂停使用。',''),row(
+  if(!r)return h('div','warn',p('主题、分段要求、参数或角色资料有改动，旧剧本已暂停使用。',''),row(
     button('查看上次剧本',()=>modal('上次剧本',h('pre','',t.review.script||t.review.segments.map(s=>s.prompt).join('\n\n'))),'plain tiny'),
     button('放弃旧剧本',remove,'plain tiny')));
   const title=isStory(t)?(r.story_title||'故事分镜'):'生成提示词';
   const panel=stack(row(h('h2','',title),button('回到原文',remove,'plain tiny')));
+  if(r.unsavedId)panel.append(h('div','warn',
+    p('编剧已完成，但本机没能保存原稿。请先'+(isStory(t)?'导出分镜':'复制提示词')+'，保持启动窗口打开，检查磁盘空间和写入权限。',''),
+    button('重试保存原稿',async()=>{
+      const record=await api('drafts/'+r.unsavedId);
+      if(record.status!=='done'||record.storage_error)throw new Error('原稿还未能保存，请保留当前内容，稍后再试。');
+      if(t.review!==r)return;
+      delete r.unsavedId;save(t);
+      if(t===task())render();
+      notice('编剧原稿已保存，保留当前编辑内容。');
+    },'outline tiny','refresh')));
+  if(isStory(t))panel.append(h('div','row between wrap',
+    button('逐段预览',()=>preview(t),'outline tiny','eye'),
+    button('导出分镜',()=>exportBoard(t,r),'outline tiny','download')),
+    small('导出包含文字和角色引用，不含素材、算力设置或重拍记录。'));
   if(t.source)panel.append(p('保留前 '+t.source.count+' 段原片。重拍从第 '+(t.source.count+1)+' 段开始，原版不会被覆盖。','done'));
   if(r.adjustments?.length)panel.append(p(r.adjustments.join('。'),'callout'));
+  if(!r.unsavedId&&r.save_warning)panel.append(p(r.save_warning,'warn'));
   if(!isStory(t)){
     panel.append(area(r.script,'生成提示词','填写生成提示词',v=>{r.script=v;save(t);},'script',8));
   }else{
@@ -330,10 +493,16 @@ function renderReview(t){
     r.segments.forEach((seg,i)=>{
       const reused=i<(t.source?.count||0);
       const title=[h('span','chip',String(i+1).padStart(2,'0')),h('span','grow',seg.summary||'分镜 '+(i+1)),small(reused?'沿用':seg.duration_sec+' 秒')];
-      const prompt=area(seg.prompt,'第 '+(i+1)+' 段提示词','描述画面和动作',v=>{seg.prompt=v;save(t);});
+      const edit=button('调整动作和衔接',()=>editBeat(t,r,i),'outline tiny','edit');
+      edit.hidden=reused||!shotFields(seg.prompt);
+      const prompt=area(seg.prompt,'第 '+(i+1)+' 段提示词','描述画面和动作',v=>{
+        seg.prompt=v;edit.hidden=!shotFields(v);save(t);
+      });
       prompt.readOnly=reused;
-      const s=details(title,seg.opening?p('原稿开场 · '+seg.opening):null,
-        seg.ending?p('原稿收尾 · '+seg.ending):null,prompt,
+      const s=details(title,t.cues?.[i]?p('指定剧情 · '+t.cues[i],'callout'):null,
+        seg.opening?p('原稿开场 · '+seg.opening):null,
+        seg.ending?p('原稿收尾 · '+seg.ending):null,
+        row(small('完整提示词'),edit),prompt,
         !reused&&i>0?check('这一段切换镜头，不继承上段画面',!!seg.cut,v=>{seg.cut=v;save(t);}):null);
       s.className='shot';s.open=!!t.source&&t.source.count===i;items.append(s);
     });
@@ -342,6 +511,35 @@ function renderReview(t){
   return panel;
 }
 
+function cueEditor(t){
+  const title=h('span');
+  const count=()=>{
+    const n=activeCues(t).filter(Boolean).length;
+    title.textContent=n?'指定每段剧情 · 已填 '+n+' / '+t.count:'指定每段剧情（可选）';
+  };
+  count();
+  const fields=Array.from({length:t.count},(_,i)=>{
+    const label='第 '+(i+1)+' 段';
+    const input=area(t.cues?.[i],label+'指定剧情','留空交给编剧',value=>{
+      const previous=currentReview(t);
+      t.cues[i]=value;t.error='';count();save(t);
+      if(previous!==currentReview(t)){
+        const caret=input.selectionStart;
+        drawEditor(t);
+        const next=$('cue-'+i);
+        next.closest('details').open=true;next.focus({preventScroll:true});next.setSelectionRange(caret,caret);
+      }
+      showActions(t);
+    },'cue-input',2);
+    input.id='cue-'+i;input.maxLength=160;
+    return h('label','cue',h('span','',label,small(i*t.seconds+'–'+(i+1)*t.seconds+' 秒')),input);
+  });
+  const box=details(title,p('只填需要控制的段落，例如「萤火虫飞进灯罩，灯才亮起」。其他段落由编剧衔接。时间为预计值。'),...fields);
+  box.className='cue-editor';
+  box.open=t.cuesOpen??(activeCues(t).length>0&&!t.review);
+  box.ontoggle=()=>{if(box.isConnected){t.cuesOpen=box.open;save(t);}};
+  return box;
+}
 function drawEditor(t){
   const target=$('editor');
   if(t.jobId){
@@ -360,7 +558,8 @@ function drawEditor(t){
       const btn=button('播放',()=>{t.selected=i;showPlayer(t);},'tiny','play');
       const rowText=[h('span','chip',String(i+1).padStart(2,'0')),label,
         clip?h('span','chip',clip.seconds.toFixed(1)+'s'):small('待完成')];
-      const contents=[row(p(status||''),clip?btn:null),script?h('pre','',script):p('分镜准备中')];
+      const contents=[row(p(status||''),clip?btn:null),job.cues?.[i]?p('指定剧情 · '+job.cues[i],'callout'):null,
+        script?h('pre','',script):p('分镜准备中')];
       if(isStory(t)&&i>0&&complete(t))
         contents.push(button('从第 '+(i+1)+' 段重拍',()=>revise(t,i),'outline','refresh'));
       const item=details(rowText,...contents);
@@ -401,7 +600,8 @@ function drawEditor(t){
   },'plain','spark');
   const writerLabel=canWrite()?caps.writer.label:'设置编剧';
   const prompt=h('div','field',
-    h('div','caption',h('label','',story?'故事主题':'画面描述'),sample),
+    h('div','caption',h('label','',story?'故事主题':'画面描述'),
+      h('div','row wrap',story?button('导入分镜',()=>importBoard(t),'plain','upload'):null,sample)),
     h('div','promptbox',idea,row(button(writerLabel+(canWrite()&&caps.writer.provider==='local'?' · 无需云算力':''),openWriter,'hint plain writer-link','wand'),
       counter)));
   prompt.querySelector('label').htmlFor='idea';
@@ -430,7 +630,7 @@ function drawEditor(t){
     settings.append(row(check('完成后关闭本工作台启动的实例',t.shutdown,v=>{t.shutdown=v;save(t);}),
       button('算力详情',openCompute,'plain tiny')));
   }
-  target.replaceChildren(...[modes,prompt,renderRefs(t),opts,settings,renderReview(t)].filter(Boolean));
+  target.replaceChildren(...[modes,prompt,renderRefs(t),opts,story?cueEditor(t):null,settings,renderReview(t)].filter(Boolean));
   if(t.writing){
     target.querySelectorAll('button,select,textarea,input').forEach(el=>el.disabled=true);
   }
@@ -476,7 +676,16 @@ function showActions(t){
   const launch=button(label,()=>askSubmit(t),'strong','play');
   launch.disabled=!ready||t.writing||!!(t.review&&!r)||(!r&&story&&noWriter)||caps.video==='unconfigured';
   actions.append(h('div','actionrow',write,launch));
-  if(t.writing)actions.append(p('正在编剧'+(t.elapsed?' · '+t.elapsed+' 秒':'')+'。可以切换草稿，刷新后会继续查询。','callout'));
+  if(t.writing){
+    const status=t.draftProgress;
+    const detail=status?(status.total>1?'已写完 '+status.completed+' / '+status.total+' 段 · ':'')+'已收到 '+status.chars+' 字符':'正在编剧';
+    if(status&&status.total>1){
+      const bars=h('div','progress');
+      for(let i=0;i<status.total;i++)bars.append(h('span',i<status.completed?'complete':i===status.completed?'pending':''));
+      actions.append(bars);
+    }
+    actions.append(p(detail+(t.elapsed?' · '+t.elapsed+' 秒':'')+'。可以切换草稿，刷新后会继续查询。','callout'));
+  }
   else if(caps.video==='unconfigured')actions.append(p('连接视频服务后即可生成。'));
   else if(story&&noWriter&&!r)actions.append(p('故事拆段需要编剧，请接入本机模型或独立接口。','warn'));
   else if(caps.video==='autodl')actions.append(p('编剧预览不会开机。提交视频时如需启动，会先显示计费提示。'));
@@ -484,8 +693,8 @@ function showActions(t){
 async function draft(t){
   if(t.writing||t.jobId)return;
   if(!t.text.trim())throw new Error('请先写下主题。');
-  const fields=isStory(t)?{outline:t.text,count:t.count,seconds:t.seconds}:{theme:t.text,duration_sec:t.duration};
-  t.elapsed=0;t.pendingDraft={id:requestID(),signature:signature(t),body:{...base(t),mode:t.mode,...fields}};
+  const fields=isStory(t)?{outline:t.text,count:t.count,seconds:t.seconds,cues:activeCues(t)}:{theme:t.text,duration_sec:t.duration};
+  t.elapsed=0;t.draftProgress=null;t.pendingDraft={id:requestID(),signature:signature(t),body:{...base(t),mode:t.mode,...fields}};
   t.error='';t.writing=true;save(t);render();
   await pollDraft(t,true);
 }
@@ -498,6 +707,7 @@ async function pollDraft(t,create=false){
     if(t!==drafts[t.i]||pending!==t.pendingDraft)return;
     t.error='';
     if(reply.status==='writing'){
+      t.draftProgress=reply.progress||null;
       const elapsed=Math.max(0,Math.floor(Date.now()/1000-reply.started_at));
       t.elapsed=elapsed;
       if(task()===t)showActions(t);
@@ -505,12 +715,13 @@ async function pollDraft(t,create=false){
     }
     if(reply.status==='done'){
       t.review={...reply.result,signature:pending.signature};
+      if(reply.storage_error)t.review.unsavedId=pending.id;
       t.source=null;t.raw=false;
     }else t.error=reply.message||'编剧任务未完成。';
-    t.pendingDraft=null;t.writing=false;
+    t.pendingDraft=null;t.writing=false;t.draftProgress=null;
   }catch(e){
     t.error=e.message;
-    if(e.status===404||[400,409,422,429].includes(e.status)){
+    if([400,404,409,422,429,507].includes(e.status)){
       t.writing=false;t.pendingDraft=null;
     }
   }finally{
@@ -532,7 +743,7 @@ function requestFor(t){
   const body={...base(t),request_id:requestID(),cast_id:r?.cast_id||'',quality:t.quality,
     shutdown_after:caps.video==='autodl'&&t.shutdown};
   if(!story)return {...body,theme:t.text,duration_sec:t.duration,script:r?.script||((t.raw||!canWrite())?t.text:'')};
-  return {...body,outline:t.text,count:t.count,seconds:t.seconds,transition:t.transition,auto_plan:!r,
+  return {...body,outline:t.text,story_title:r?.story_title||'',count:t.count,seconds:t.seconds,cues:activeCues(t),transition:t.transition,auto_plan:!r,
     segments:r?.segments||[],source_job_id:t.source?.id||'',reuse_count:t.source?.count||0};
 }
 function askSubmit(t){
@@ -553,7 +764,7 @@ async function submit(t,body){
     t.submitting=false;await poll(t,true);
   }catch(e){
     t.submitting=false;
-    if([400,401,403,422].includes(e.status)){t.jobId=null;t.request=null;save(t);}
+    if([400,401,403,422].includes(e.status)||e.code==='checkpoint_failed'){t.jobId=null;t.request=null;save(t);}
     t.error=e.message;if(t===task())render();
   }
 }
@@ -562,14 +773,14 @@ function reviewFromJob(t,j){
   const film=j.story||j;
   const data={cast_id:j.cast_id||'',signature:signature(t)};
   if(j.mode==='story'&&film.segments?.length)
-    return {...data,segments:structuredClone(film.segments),story_title:film.story_title||'故事分镜',adjustments:film.adjustments};
+    return {...data,segments:structuredClone(film.segments),story_title:j.display_title||film.story_title||'故事分镜',adjustments:film.adjustments};
   if(j.mode==='single'&&j.plans?.length)
     return {...data,script:j.plans[0].script};
   return null;
 }
 function hydrate(t,j){
   const segs=j.story?.segments||j.segments;
-  Object.assign(t,{mode:j.mode,refs:j.ref_images||[],text:j.outline||j.theme||j.themes?.[0]||'',
+  Object.assign(t,{mode:j.mode,refs:j.ref_images||[],cues:[...(j.cues||[])],text:j.outline||j.theme||j.themes?.[0]||'',
     ratio:j.aspect_ratio||'9:16',quality:j.quality||'standard',duration:j.duration_sec||6,
     count:segs?.length||j.count||4,seconds:segs?.[0]?.duration_sec||j.seconds||5,
     transition:j.transition||(j.continuity===false?'cut':'auto')});
@@ -597,6 +808,7 @@ async function poll(t,force=false){
     if(original!==t.jobId||drafts[t.i]!==t)return;
     const update=!before||before.status!==job.status||before.message!==job.message||
       before.clips?.length!==job.clips?.length||before.power_message!==job.power_message||before.released!==job.released||
+      before.storage_error!==job.storage_error||
       before.soundtracks?.length!==job.soundtracks?.length;
     if(!before)hydrate(t,job);
     t.job=job;t.request=null;t.error='';save(t);
@@ -715,6 +927,7 @@ function showPlayer(t){
     return;
   }
   if(!j){output.append(p(t.error?'等待重新连接':'正在查找原任务…'));return;}
+  if(j.storage_error)output.append(p('最新进度只保留在内存中。请保持启动窗口打开，恢复磁盘空间和写入权限后再核对原任务。','warn'));
   const hold=['unknown','paused'].includes(j.status),bad=j.status==='failed'||hold;
   const msg=hold&&!j.released?'已暂停自动关机，请及时核对实例计费和远端队列。':'';
   if(!done){
@@ -754,14 +967,14 @@ async function showHistory(){
     const load=async()=>{
       const found=drafts.find(d=>d.jobId===j.job_id);
       if(found){close();switchTab(found.i);return;}
-      let d=drafts.find(d=>!d.writing&&!d.jobId&&!d.refs.length&&!d.text);
+      let d=drafts.find(d=>!d.writing&&!d.jobId&&!d.refs.length&&!d.text&&!d.cues?.some(Boolean));
       if(!d&&!busy(task()))d=task();
       if(!d)throw new Error('请先切换到一个空闲草稿。');
       const pick=async()=>{
         const loaded=fresh(d.i);loaded.jobId=j.job_id;
         drafts[d.i]=loaded;save(loaded);close();switchTab(d.i);await poll(loaded,true);
       };
-      if(!d.jobId&&(d.text||d.refs.length))confirmDialog('加载作品','将替换当前未提交的草稿内容。','确认加载',pick);
+      if(!d.jobId&&(d.text||d.refs.length||d.cues?.some(Boolean)))confirmDialog('加载作品','将替换当前未提交的草稿内容。','确认加载',pick);
       else await pick();
     };
     const rename=()=>{

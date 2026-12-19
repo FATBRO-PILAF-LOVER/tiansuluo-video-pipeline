@@ -32,6 +32,7 @@ import config
 import cast
 from local_files import save_json
 import writer
+import storyboard
 from writer_install import WriterInstaller
 import workflow_profiles as profiles
 import hashlib
@@ -54,7 +55,7 @@ async def lifespan(app):
         watchdog.stop()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.4", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.5", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -274,12 +275,14 @@ class StoryGenerateRequest(VideoRequest):
     continuity: bool = True
     transition: Literal["auto", "motion", "frame", "cut"] = "frame"
     outline: str = ""
+    story_title: str = ""
     segments: list[dict] = Field(default_factory=list, max_length=6)
     auto_plan: bool = False
     count: int = Field(4, ge=2, le=6)
     seconds: int = Field(5, ge=4, le=10)
     source_job_id: str = Field("", pattern="^[a-f0-9]{32}$|^$")
     reuse_count: int = Field(0, ge=0, le=5)
+    cues: list[str] = Field(default_factory=list, max_length=6)
 
 
 class ReferenceHints(Inputs):
@@ -296,6 +299,7 @@ class StoryOptimizeRequest(ReferenceHints):
     outline: str
     count: int = Field(3, ge=2, le=6)
     seconds: int = Field(6, ge=4, le=10)
+    cues: list[str] = Field(default_factory=list, max_length=6)
 
 
 def _get_autodl_client():
@@ -593,7 +597,7 @@ def writer_setup(req: SetupRequest):
             raise HTTPException(409, str(exc)) from exc
 
 
-def _write_script(req, story=False):
+def _write_script(req, story=False, progress=None):
     if _installer.busy():
         raise HTTPException(409, "本机编剧正在安装，请等安装完成后再编剧。")
     text = (req.outline if story else req.theme).strip()
@@ -602,6 +606,8 @@ def _write_script(req, story=False):
     if story and req.count * req.seconds > config.STORY_TOTAL_DURATION_MAX:
         raise HTTPException(400, "故事总时长不能超过 48 秒")
     try:
+        if story:
+            m1.timeline_cues(req.cues, req.count)
         entries, _ = cast.prepare(req.ref_images)
         if not entries and req.ref_image_count:
             entries = cast.for_count(req.ref_image_count, req.kinds)
@@ -617,14 +623,20 @@ def _write_script(req, story=False):
                 if config.COMFYUI_BASE_URL:
                     raise RuntimeError("独立 ComfyUI 请搭配本机编剧或外部编剧接口")
                 uid = _select(allow_start=False)["uuid"]
-            kwargs = dict(entries=entries, instance_uuid=uid, ratio=req.aspect_ratio)
+            kwargs = dict(entries=entries, instance_uuid=uid, ratio=req.aspect_ratio, progress=progress)
             common = {"cast_id": cast.fingerprint(entries) if req.ref_images else "",
                       "writer": writer.status(), "cast": entries}
             if story:
-                data = m1.generate_story_segments(text, count=req.count, seconds=req.seconds, **kwargs)
+                data = m1.generate_story_segments(text, count=req.count, seconds=req.seconds, cues=req.cues, **kwargs)
                 return {**data, **common}
             script = m1.generate_script(text, duration=req.duration_sec, **kwargs)
-            return {**m1.parse_script_to_segments(script), **common, "saved_path": m1.save_script(script)}
+            result = {**m1.parse_script_to_segments(script), **common}
+            try:
+                result["saved_path"] = m1.save_script(script)
+            except OSError:
+                # The additional text copy must never invalidate a complete model response.
+                result.update(saved_path="", save_warning="未能另存提示词 TXT 文件。可直接复制下方原文。")
+            return result
     except Exception as e:
         reason = _error(e)
         code = 422 if isinstance(e, ValueError) else 502
@@ -648,6 +660,15 @@ def story_optimize(req: StoryOptimizeRequest):
     return _write_script(req, story=True)
 
 
+@app.post("/api/story/review")
+def review_storyboard(req: storyboard.Board):
+    """Validate a portable storyboard entirely on this computer."""
+    try:
+        return storyboard.review(req)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, _error(exc)) from exc
+
+
 class DraftRequest(ReferenceHints):
     mode: Literal["single", "story"]
     theme: str = ""
@@ -655,10 +676,14 @@ class DraftRequest(ReferenceHints):
     duration_sec: int | None = Field(default=None, ge=1, le=config.TOTAL_DURATION_MAX)
     count: int = Field(4, ge=2, le=6)
     seconds: int = Field(5, ge=4, le=10)
+    cues: list[str] = Field(default_factory=list, max_length=6)
 
 
 _draft_lock = threading.Lock()
 _drafting = set()
+_draft_progress = {}
+_unsaved_drafts = {}
+_DRAFT_LIMIT = 3
 
 
 def _draft_file(draft_id):
@@ -672,17 +697,34 @@ def _put_draft(path, record):
 
 
 def _get_draft(path):
+    # All callers hold _draft_lock. Retry only the local write, never the writer.
+    if path in _unsaved_drafts:
+        record = _unsaved_drafts[path]
+        try:
+            _put_draft(path, record)
+        except OSError:
+            return dict(record, storage_error=True)
+        del _unsaved_drafts[path]
+        return record
     if not path.is_file():
         raise HTTPException(404, "本机未找到该编剧任务")
     record = json.loads(path.read_text(encoding="utf8"))
     if record["status"] == "writing" and path not in _drafting:
         record.update(status="failed", message="本地服务曾中断，未重新请求编剧。可自行重试。")
+    elif record["status"] == "writing" and path in _draft_progress:
+        record["progress"] = _draft_progress[path]
     return record
 
 
 def _draft_worker(path, record, req):
+    def report(chars, complete):
+        # The stream is transient. Only the complete, validated draft goes on disk.
+        with _draft_lock:
+            _draft_progress[path] = {"chars": chars, "completed": complete,
+                                     "total": req.count if req.mode == "story" else 1}
+
     try:
-        result = _write_script(req, req.mode == "story")
+        result = _write_script(req, req.mode == "story", report)
         record.update(status="done", result=result)
     except HTTPException as exc:
         record.update(status="failed", message=exc.detail)
@@ -692,27 +734,46 @@ def _draft_worker(path, record, req):
         with _draft_lock:
             try:
                 _put_draft(path, record)
+            except OSError:
+                _unsaved_drafts[path] = record
             finally:
                 _drafting.discard(path)
+                _draft_progress.pop(path, None)
 
 
 @app.post("/api/drafts/{draft_id}")
 def start_draft(draft_id: str, req: DraftRequest):
     """Persist a writing attempt independently of the browser's HTTP connection."""
     path = _draft_file(draft_id)
-    digest = hashlib.sha256(req.model_dump_json().encode()).hexdigest()
+    if req.cues:
+        try:
+            m1.timeline_cues(req.cues, req.count if req.mode == "story" else 0)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    # Preserve rc.4 draft identifiers for requests without shot-specific directions.
+    digest = hashlib.sha256(req.model_dump_json(exclude=None if req.cues else {"cues"}).encode()).hexdigest()
     with _draft_lock:
-        if path.exists():
+        if path in _unsaved_drafts or path.exists():
             record = _get_draft(path)
             if record["digest"] != digest:
                 raise HTTPException(409, "编剧编号已用于另一份草稿")
             return record
         if _installer.busy():
             raise HTTPException(409, "本机编剧正在安装，请等安装完成后再编剧。")
-        if len(_drafting) >= 3:
+        if len(_drafting) >= _DRAFT_LIMIT:
             raise HTTPException(429, "三份草稿都在编剧，请稍后再试")
+        if len(_drafting) + len(_unsaved_drafts) >= _DRAFT_LIMIT:
+            # Never evict a finished draft to make room for another paid request.
+            for pending in list(_unsaved_drafts):
+                if not _get_draft(pending).get("storage_error"):
+                    break
+            else:
+                raise HTTPException(507, "旧草稿仍无法保存，请检查 prompts 目录权限与磁盘空间。未请求编剧。")
         record = dict(draft_id=draft_id, digest=digest, status="writing", started_at=time.time())
-        _put_draft(path, record)
+        try:
+            _put_draft(path, record)
+        except OSError as exc:
+            raise HTTPException(507, "无法创建草稿，请检查 prompts 目录权限与磁盘空间。未请求编剧。") from exc
         _drafting.add(path)
         try:
             threading.Thread(target=_draft_worker, args=(path, record.copy(), req), daemon=True).start()
@@ -783,12 +844,38 @@ def _has_new_clips(job):
     return len(job.get("segment_paths", [])) > job.get("request", {}).get("reuse_count", 0)
 
 
-def _save(job_id, **changes):
-    # 同一目录原子替换。只在本机保存用于恢复的请求和执行进度。
+class CheckpointError(RuntimeError):
+    """No new external action may start after a failed local checkpoint."""
+
+
+@app.exception_handler(CheckpointError)
+async def checkpoint_failure(request, exc):
+    return JSONResponse({"detail": str(exc), "code": "checkpoint_failed"}, status_code=507)
+
+
+def _save(job_id, *, observed=False, **changes):
+    """Persist intent before acting. A cloud receipt, once observed, must survive in memory."""
     with _jobs_lock:
-        job = _jobs[job_id]
+        job = _jobs.get(job_id, {})
+        record = {**job, **changes}
+        record.pop("storage_error", None)
+        try:
+            save_json(_checkpoint(job_id), record)
+        except OSError as exc:
+            if observed:
+                job.update(changes, storage_error=True)
+            raise CheckpointError("本机无法保存任务进度，请检查 logs 目录权限与磁盘空间，再核对原任务") from exc
+        job.pop("storage_error", None)
         job.update(changes)
-        save_json(_checkpoint(job_id), job)
+        _jobs[job_id] = job
+
+
+def _record_outcome(job_id, **changes):
+    """End states remain visible and protected even when the disk is unavailable."""
+    try:
+        _save(job_id, observed=True, **changes)
+    except CheckpointError:
+        pass  # The status endpoint exposes storage_error until the next successful write.
 
 
 def _restore_jobs():
@@ -816,8 +903,10 @@ def _launch(job_id):
         threading.Thread(target=_worker, args=(job_id,), daemon=True).start()
     except Exception:
         watchdog.job_finished()
-        _save(job_id, status="paused" if _jobs[job_id].get("prompt_id") else "failed",
-              message="后台线程启动失败")
+        job = _jobs[job_id]
+        status = "unknown" if job.get("submitting") else (
+            "paused" if job.get("prompt_id") or _has_new_clips(job) else "failed")
+        _record_outcome(job_id, status=status, message="后台线程启动失败")
         raise
 
 
@@ -860,6 +949,8 @@ def _enqueue(req, story):
             entries, paths = _check_inputs(req)
             module4._ffmpeg_path()
             previous_paths, previous_clips = [], []
+            if story:
+                m1.timeline_cues(req.cues, req.count if req.auto_plan else len(req.segments))
             if story and req.auto_plan:
                 if req.reuse_count or req.source_job_id or req.segments or not req.outline.strip():
                     raise ValueError("自动成片只需要故事主题和分段参数，请勿同时提交已有分镜")
@@ -896,8 +987,8 @@ def _enqueue(req, story):
                 for i, t in enumerate(themes)]
         for i, path in enumerate(previous_paths):
             subs[i].update(status="done", message="沿用原片", output_path=path)
-        _jobs[job_id] = {}
-        _save(job_id, status="queued", request=body, mode="story" if story else "single",
+        title = " ".join(req.story_title.split())[:80] if story and not req.auto_plan else ""
+        _save(job_id, status="queued", request=body, mode="story" if story else "single", display_title=title,
               total=len(themes), themes=themes, started_at=time.time(), message="已排队",
               cast=entries, plans=[], seed=secrets.randbits(48), clips=previous_clips,
               workflow=profiles.selected(), workflow_id=profile_hash,
@@ -986,9 +1077,8 @@ def _worker(job_id):
             status = "paused"
         else:
             status = "failed"
-        _save(job_id, status=status, message=_error(e),
-              failure_stage=job["status"],
-              released=(len(job["segment_paths"]) == job["total"]))
+        _record_outcome(job_id, status=status, message=_error(e), failure_stage=job["status"],
+                        released=(len(job["segment_paths"]) == job["total"]))
     finally:
         watchdog.job_finished()
         if job["status"] in ("done", "failed") and job["request"].get("shutdown_after"):
@@ -999,14 +1089,14 @@ def _shutdown_after(job_id, job):
     uid = job.get("instance_uuid") or job.get("startup_target")
     with watchdog._lock:
         if not uid or not _owned or uid != _active_instance_uuid:
-            _save(job_id, power_message="未取得本工作台开机归属，保持原状态")
+            _record_outcome(job_id, power_message="未取得本工作台开机归属，保持原状态")
             return
         try:
             result = watchdog.shutdown(expected=uid)
         except ShutdownUnconfirmed:
             result = {"status": "unconfirmed"}
         except Exception as e:
-            _save(job_id, power_message="保留实例，请检查队列与费用。" + _error(e))
+            _record_outcome(job_id, power_message="保留实例，请检查队列与费用。" + _error(e))
             return
     deadline = time.monotonic() + 60
     for attempt in range(15):
@@ -1019,20 +1109,28 @@ def _shutdown_after(job_id, job):
         except (requests.RequestException, RuntimeError, ValueError):
             continue
         if stopped:
-            _save(job_id, power_message="已确认关机")
+            _record_outcome(job_id, power_message="已确认关机")
             return
     msg = ("关机回执中断，未重复发送。请立即在 AutoDL 核对状态与费用。"
            if result["status"] == "unconfirmed" else "关机已申请，请核实最终状态")
-    _save(job_id, power_message=msg)
+    _record_outcome(job_id, power_message=msg)
 
 
 def _make_plans(job_id, job, req, entries, uid=None):
     plans = []
+    def report(chars, complete):
+        # Progress is not a checkpoint and must not cause a disk write on each token.
+        with _jobs_lock:
+            label = (f"已写完 {complete}/{req.count} 段" if job["mode"] == "story"
+                     else f"正在编写第 {len(plans)+1} 条")
+            job["message"] = f"本机编剧 · {label} · 已收到 {chars} 字符"
+
     if job["mode"] == "story" and req.auto_plan:
         _save(job_id, status="writing", message=f"编剧正在把主题拆为 {req.count} 段")
         with _writer:
-            film = m1.generate_story_segments(req.outline, entries=entries, count=req.count,
-                                              seconds=req.seconds, ratio=req.aspect_ratio, instance_uuid=uid)
+            film = m1.generate_story_segments(req.outline, entries=entries, count=req.count, cues=req.cues,
+                                              seconds=req.seconds, ratio=req.aspect_ratio, instance_uuid=uid,
+                                              progress=report)
         themes = [seg["summary"] for seg in film["segments"]]
         _save(job_id, story=film, themes=themes,
               subs=[dict(job["subs"][i], theme=t) for i, t in enumerate(themes)])
@@ -1046,7 +1144,7 @@ def _make_plans(job_id, job, req, entries, uid=None):
                 _save(job_id, status="writing", message=f"正在编写第 {i+1} 条剧本")
                 with _writer:
                     script = m1.generate_script(theme, instance_uuid=uid, entries=entries,
-                                                duration=req.duration_sec, ratio=req.aspect_ratio)
+                                                duration=req.duration_sec, ratio=req.aspect_ratio, progress=report)
             duration = req.duration_sec or m1.parse_script_to_segments(script)["duration_sec"]
         plans.append({"script": cast.bind(script, entries, getattr(req, "outline", theme)),
                       "duration_sec": duration})
@@ -1085,11 +1183,11 @@ def _pipeline(job_id, job):
         else:
             result = _select(
                 on_target=lambda value, confirmed: _save(
-                    job_id, startup_target=value, startup_confirmed=confirmed,
+                    job_id, observed=True, startup_target=value, startup_confirmed=confirmed,
                     message="等待目标实例的视频服务就绪" if confirmed else "开机响应不确定，请核对控制台"),
                 on_wait=lambda message: _save(job_id, message=message))
             uid, url = result["uuid"], result["comfyui_url"]
-            _save(job_id, instance_uuid=uid, direct_id=_url_hash(url) if uid == "direct" else None)
+            _save(job_id, observed=True, instance_uuid=uid, direct_id=_url_hash(url) if uid == "direct" else None)
         if not job.get("plans"):
             _make_plans(job_id, job, req, entries, uid)
         client = m3.ComfyUIClient(url)
@@ -1111,7 +1209,8 @@ def _pipeline(job_id, job):
             if not job.get("client_id"):
                 raise m3.SubmissionUnknown("无法确认旧任务编号，请手动检查队列")
             pid = client.find_submission(job["client_id"])
-            _save(job_id, prompt_id=pid, prompt_ids=job["prompt_ids"] + [pid], submitting=False)
+            _save(job_id, observed=True, prompt_id=pid, prompt_ids=job["prompt_ids"] + [pid],
+                  submitting=False, recovered=job.get("recovered", []) + [i+1])
         if not pid:
             template = m3.load_workflow_template()
             if job.get("workflow_id") and profiles.signature(template, m3._bindings()) != job["workflow_id"]:
@@ -1148,14 +1247,16 @@ def _pipeline(job_id, job):
             marker = uuid.uuid4().hex
             _save(job_id, status="generating", submitting=True, client_id=marker,
                   current_prompt=script, message=f"正在提交第 {i+1}/{total} 段")
+            recovered = []
             try:
                 pid = client._post_prompt(workflow, client_id=marker)
             except m3.SubmissionUnknown:
                 # The original request may already be running. Only read the queue/history.
                 _save(job_id, message=f"第 {i+1} 段回执中断，正按原编号核对，不会重发")
                 pid = client.find_submission(marker)
-                _save(job_id, recovered=job.get("recovered", []) + [i+1])
-            _save(job_id, prompt_id=pid, prompt_ids=job["prompt_ids"] + [pid], submitting=False)
+                recovered = [i+1]
+            _save(job_id, observed=True, prompt_id=pid, prompt_ids=job["prompt_ids"] + [pid],
+                  submitting=False, recovered=job.get("recovered", []) + recovered)
         _save(job_id, status="generating", message=f"GPU 生成与下载 · 第 {i+1}/{total} 段")
         client.resume_one(pid, path)
         clip = module4.inspect_clip(path)

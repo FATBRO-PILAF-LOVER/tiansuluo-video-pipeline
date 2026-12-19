@@ -135,6 +135,18 @@ details+details{margin-top:8px}
 .shot summary:after{content:"+";font-size:17px;color:#5b776e}
 .shot[open] summary:after{content:"−"}
 .shot .chip{white-space:nowrap;flex-shrink:0}
+.cue-editor{border:1px solid var(--line);background:#fbfcf9;border-radius:12px;padding:0 14px}
+.cue-editor>summary{color:#315d48;font-size:13px;font-weight:560;padding:11px 0}
+.cue-editor>.stack{gap:10px;padding:0 0 14px}
+.cue{display:grid;grid-template-columns:72px minmax(0,1fr);align-items:center;gap:10px;color:#28513f;font-size:13px}
+.cue .small{display:block;font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.cue .cue-input{box-sizing:border-box;background:white;resize:vertical;width:100%;min-height:52px;padding:8px 11px;font-size:13px;line-height:1.5}
+.board-file{width:100%;max-width:100%;min-width:0;padding:12px;background:#f4f6f1;border-radius:10px}
+.board-file::file-selector-button{padding:7px 11px;margin-right:10px;background:#e1ece3;color:#1e553f;border:none;border-radius:7px;cursor:pointer}
+.chips button[aria-pressed=true]{background:#215c48;color:#fff}
+.beat-input{font-size:14px;line-height:1.6;min-height:56px;padding:10px 12px;resize:vertical}
+.beat-actions{position:sticky;bottom:0;background:#fff;padding:10px 0 9px;box-shadow:0 -8px 12px -6px #fff}
+.beat-input:focus{scroll-margin:76px 0}
 .chip{background:#e9f1eb;border-radius:7px;padding:3px 7px;color:#37705b;font-size:12px;display:inline-flex;align-items:center;gap:5px;font-weight:540}
 .readonly{background:#f5f6f3}
 .monitor{padding:22px;position:sticky;top:18px}

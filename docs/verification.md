@@ -15,8 +15,10 @@ python -m unittest discover -s tests -t . -v
 另可在 Windows 上用已安装的 Edge 检查工作台界面。每次使用临时浏览器配置和隔离的本机测试目录。测试会阻止真实生成请求，模拟首次预览返回 HTTP 502，核对重试前后的主题与角色资料。可用 `--browser` 指向其他 Chromium 浏览器。`--playback` 需要浏览器支持 H.264，使用本机临时生成的双色短片检查成片跳转和原片切换。
 
 ```bash
-python -m tests.ui_smoke --preview-dir .local/smoke --playback
+python -m tests.ui_smoke --preview-dir .local/smoke --playback --storyboard
 ```
+
+`--storyboard` 检查示例分镜、导入及导出、更新动作、跨段同步和刷新后还原。测试分别在 390 和 1280 像素宽的窗口里运行，不使用日常浏览器的个人配置。
 
 ## 命令行
 
@@ -25,7 +27,11 @@ python -m tests.ui_smoke --preview-dir .local/smoke --playback
 ```bash
 python main.py "小圆跟着萤火虫回家" --character 小圆
 python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --seconds 5 --write-only
+python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --cue 3 "萤火虫进门后灯才亮" --cue 4 "小圆轻跳一次后站稳" --write-only
+python main.py --board static/river-story.json
 ```
+
+段号从 1 开始。每个 `--cue` 指定一段，最多 160 字，未指定的段落交给编剧。使用 `--board` 可单独核对分镜文件。示例《纸船过桥》不引用私人素材，仅需启动本机工作台。文件应为不超过 1 MB 的 UTF-8 JSON。
 
 `--write-only` 会请求配置的编剧。兼容接口可能按量收费，实例内编剧要求实例已运行。命令行等待草稿时中断，仍可用 `python main.py --draft 编号` 查结果。
 
@@ -34,7 +40,10 @@ python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --seco
 ```bash
 python main.py "小圆歪头看蝴蝶" --character 小圆 --seconds 6 --generate --raw
 python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --seconds 5 --generate
+python main.py --board static/river-story.json --generate
 ```
+
+按分镜生成会跳过编剧，沿用文件中每段的实际提示词、时长、切镜和角色引用。其余转场采用自动模式。请先核对分镜与服务配置。更换脚本或素材后需要重新核对。
 
 - `python main.py --job 编号` 只读查询。需要恢复时，在后面加 `--resume`。这会尝试找回原任务，可能继续提交原计划中尚未执行的分段。
 - `--request-id` 可提供预先保存的 32 位小写十六进制编号，例如用 Python 的 `uuid.uuid4().hex` 生成。提交被中断时，先查该编号。相同编号及内容返回原任务，编号相同但内容不同返回 HTTP 409。
@@ -50,6 +59,7 @@ python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --seco
 | 本机编剧安装 | `GET /api/writer/setup` 查询状态，`POST` 同地址，JSON 字段 `action` 填 `install` 或 `pause`。首次安装会联网下载约 2.52 GB |
 | 预览角色绑定 | `POST /api/prompt/preview`，传入 theme、ref_images 等 |
 | 异步编剧 | `POST /api/drafts/{id}`，mode 填 single 或 story，随后 `GET` 同地址 |
+| 本机分镜检查 | `POST /api/story/review`，请求体参考[示例 JSON](../static/river-story.json)。本机校对角色指纹、图号、段落和时长，返回绑定角色后的提示词，不访问编剧或视频服务 |
 | 提交单片 | `POST /api/generate`，传 theme、duration_sec 等。script 非空时直接使用 |
 | 提交连续故事 | `POST /api/story/generate`，传 outline、count、seconds、auto_plan=true、transition=auto，或查阅后按 segments 提交 |
 | 查作品与进度 | `GET /api/jobs`，`GET /api/generate/{id}`。已完成的连续成片含 `chapter_starts`，单位为秒。分段计时缺失或帧数不匹配时返回空数组 |
@@ -57,6 +67,8 @@ python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --seco
 | 取成片、原片、配乐版 | `GET /api/video/{id}`，分段追加 `?index=0`，配乐版追加 `?edition=版本号` |
 | 另存本地配乐 | `POST /api/generate/{id}/soundtrack`，multipart 字段 file |
 | 查实例、价格 | `GET /api/instance/status`，`GET /api/instance/prices` |
+
+连续故事和编剧接口可传 `cues` 字符串数组。它与段数等长，空字符串保留对应位置，也可省略整个数组。本机流式编剧期间，草稿接口会返回 `progress.chars`、`progress.completed` 和 `progress.total`。只有完整解析、校验通过的分镜才能作为结果取回。第三方兼容接口仍使用普通响应。
 
 `ref_images` 按选择顺序填写。示例中第一项是仓库中的文字角色，第二项使用角色文件夹内已有的图片，第三项使用上传接口返回的场景文件名。实际图号依次为空、1、2。
 
@@ -81,14 +93,22 @@ python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --seco
 | 本机编剧下载中断 | 重新打开「编剧设置」继续安装。保留 .local/writer 下的 .part 文件。校验失败的下载会单独隔离 |
 | 实例显示运行但服务不可用 | 查看 6006 上的 ComfyUI 启动日志、节点及模型。先执行 doctor.py --online，避免反复开机 |
 | 提交结果未知、轮询超时 | 保留本机日志和原实例，在作品记录中核对并续接。找不到唯一匹配时会保持暂停 |
+| HTTP 507 或 `storage_error` | 检查磁盘及 prompts、logs 的写权限。不要关闭服务或改用新编号重发。原编剧结果写盘失败时，继续查询同一草稿可重试保存。视频请核对原任务及远端队列，按状态续接 |
 | 已取回全部分段但合成失败 | 核对磁盘空间和 FFmpeg，恢复原任务只需要本地合成 |
 | 服务重启后仍有计费或关机待核对 | 到 AutoDL 确认实例与队列。关机回执丢失后仅查询状态，重启工作台也不会认领之前运行的实例 |
 
-## 本候选版的验证边界
+## rc.5 本机验收
+
+- 在 Windows 上用本机 CPU 运行 Qwen，分别完成三段和四段文字分镜并观察流式进度。人工校正先后关系和动作次数，用分镜检查接口复核。
+- 在隔离的 Edge 和 FastAPI 环境中导入两份修订稿，核对角色描述和每段提交的内容。视频服务用上版已有的七段原片模拟返回，实际运行 FFmpeg 拼接、取回和播放，四段 481 帧、三段 362 帧。两个流程都没有再次调用编剧。
+- 本轮没有为修订稿重新渲染画面。文字稿的亮灯、开花和跳跃顺序仍需用实际生成结果确认。模拟回放使用尾帧衔接，不能验证新稿在远端的运动衔接质量。
+- 自动化测试模拟返回中断、写盘失败与重复请求。浏览器测试覆盖预览时的 HTTP 502 恢复、分镜编辑和成片定位。
+
+## 先前候选版的实测记录
 
 - 在 Windows 上，真实 Qwen 本地引擎、指向本机模型的兼容接口和配套实例内编剧均通过请求验证。第三方收费模型的响应格式和质量需要另测。
 - 已验证 H3 单片及保留原片重拍。此前的四段重拍版为 486 帧、20.25 秒，第四段从第三段实际尾帧衔接。配乐替换在本机完成。
-- 本轮通过配套 H3 服务完成三段和四段故事。三段为 124 + 119 + 119 帧，24 fps，15.08 秒。四段由隔离的 Edge 页面选角、输入主题并确认生成，测试转发器将表单交给实际后端，接着由本机 Qwen 拆分并生成四个远端任务。三个衔接点均采用运动上下文。成片为 124 + 119 + 119 + 119 帧，24 fps，20.04 秒。无页面心跳期间生成未中断，取回后确认关机。
+- rc.4 通过配套 H3 服务完成三段和四段故事。三段为 124 + 119 + 119 帧，24 fps，15.08 秒。四段由隔离的 Edge 页面选角、输入主题并确认生成，测试转发器将表单交给实际后端，接着由本机 Qwen 拆分并生成四个远端任务。三个衔接点均采用运动上下文。成片为 124 + 119 + 119 + 119 帧，24 fps，20.04 秒。无页面心跳期间生成未中断，取回后确认关机。
 - 在同一台 Windows 电脑上的独立目录测试首次启动，未使用个人 .env。使用预置的模型断点文件，经页面触发后下载完整的 CPU 引擎和模型最后 8 MiB，完成全文件校验及真实本机推理。其他操作系统和不同硬件需另验。
 - Wan 2.2 5B 用上一段实际尾帧完成一条 121 帧、5.04 秒的对照片。测试主动丢弃成功的提交响应并模拟首次轮询超时。程序从队列找回原编号，随后通过续接接口完成取回，只有一次视频提交。原片无声，成片补静音。此样例出现角色和物体混合，不足以评判不同模型的普遍效果。
 - 实测样片与角色图片保留在本机。源码包不附带这些私人素材。模型输出有随机性，动作次数、构图和物体细节仍需预览确认。

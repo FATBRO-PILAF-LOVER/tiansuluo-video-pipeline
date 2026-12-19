@@ -92,7 +92,7 @@ const tick=setInterval(()=>{
 </script>"""
 
 
-def run(case, browser, width, snapshot=None, playback=None):
+def run(case, browser, width, snapshot=None, playback=None, board=None):
     calls, results, unexpected, visits = [], [], [], []
     finished = threading.Event()
     if playback:
@@ -100,6 +100,9 @@ def run(case, browser, width, snapshot=None, playback=None):
         last = media.chapter_starts(job["clips"], job["media"])[-1]
         html = (PLAYER.replace("WIDTH", str(width)).replace("COUNT", str(job["total"]))
                 .replace("OFFSET", str(last)))
+    elif board:
+        script = Path(__file__).with_name("ui_storyboard.js").read_text(encoding="utf-8")
+        html = PAGE.split("<script>")[0].replace("WIDTH", str(width)) + "<script>" + script + "</script>"
     else:
         html = PAGE.replace("WIDTH", str(width)).replace("DISPLAY", "true" if snapshot else "false")
 
@@ -123,6 +126,8 @@ def run(case, browser, width, snapshot=None, playback=None):
             visits.append(path)
             if path == "/test":
                 return self.reply(html.encode(), "text/html;charset=utf-8")
+            if board and path == "/board-fixture":
+                return self.reply(json.dumps(board).encode(), "application/json")
             if playback and path in ("/api/jobs", "/api/generate/"+playback, "/api/video/"+playback):
                 headers = {"Range": self.headers["Range"]} if self.headers.get("Range") else {}
                 r = case.api.get(self.path, headers=headers)
@@ -144,7 +149,7 @@ def run(case, browser, width, snapshot=None, playback=None):
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
-            if length > 16384:
+            if length > (1024*1024 if board else 16384):
                 return self.send_error(413)
             data = self.rfile.read(length)
             if self.path == "/test-result":
@@ -153,6 +158,10 @@ def run(case, browser, width, snapshot=None, playback=None):
                 return self.reply(b"ok")
             if self.path == "/api/heartbeat":
                 return self.reply(b'{}', 'application/json')
+            if board and self.path == "/api/story/review":
+                calls.append(json.loads(data))
+                r = case.api.post(self.path, json=calls[-1])
+                return self.reply(r.content, "application/json", r.status_code)
             if self.path != "/api/prompt/preview":
                 unexpected.append(self.path)
                 return self.send_error(403)
@@ -205,6 +214,12 @@ def run(case, browser, width, snapshot=None, playback=None):
     case.assertEqual(results, ["ok"], f"viewport {width}px, {len(calls)} preview(s), {unexpected}")
     case.assertFalse(unexpected)
     case.assertEqual(list(s._jobs), [playback] if playback else [])
+    if board:
+        case.assertEqual(len(calls), 4)
+        case.assertEqual(calls[0]["ref_images"], [])
+        case.assertEqual(calls[2], calls[3])
+        print("PASS", width, "px", "starter, story import, editing, preview and export")
+        return
     if not snapshot and not playback:
         case.assertEqual(len(calls), 2)
         case.assertEqual(calls[0], calls[1])
@@ -235,6 +250,7 @@ def main():
                         "Microsoft/Edge/Application/msedge.exe")
     parser.add_argument("--preview-dir", type=Path, help="Save additional writer setup screenshots")
     parser.add_argument("--playback", action="store_true", help="Also exercise H.264 chapter seeking and raw clip switching")
+    parser.add_argument("--storyboard", action="store_true", help="Also check JSON import, editing, preview and export")
     args = parser.parse_args()
     if not args.browser.is_file():
         parser.error("Specify an installed Chromium browser with --browser.")
@@ -252,6 +268,12 @@ def main():
                 args.preview_dir.mkdir(exist_ok=True, parents=True)
                 run(case, args.browser, width, args.preview_dir.resolve()/f"setup-{width}.png")
             run(case, args.browser, width)
+        if args.storyboard:
+            from tests.test_storyboard import example
+            board = example([{"folder":"阿圆", "kind":"char"}])
+            for width in (390, 1280):
+                dest = args.preview_dir.resolve()/f"edit-{width}.png" if args.preview_dir else None
+                run(case, args.browser, width, snapshot=dest, board=board)
         if args.playback:
             jid = playback_fixture()
             for width in (390, 1280):

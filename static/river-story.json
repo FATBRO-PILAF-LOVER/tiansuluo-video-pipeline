@@ -1,0 +1,42 @@
+{
+  "format": "tiansuluo.story.v1",
+  "story_title": "纸船过桥",
+  "outline": "雨后，一只小红纸船沿溪流穿过石桥。漂出桥洞时，一片黄叶落在它身边，陪它去远方。",
+  "aspect_ratio": "9:16",
+  "ref_images": [],
+  "cast_id": "",
+  "cues": [
+    "靠近石桥，船身停在桥影外。",
+    "穿过桥洞，保持同一艘纸船，停在出口。",
+    "出桥后才有一片黄叶落在船旁。"
+  ],
+  "segments": [
+    {
+      "id": 1,
+      "duration_sec": 5,
+      "summary": "一只红纸船顺着水流靠近石桥。",
+      "opening": "红纸船在画面下方，船尖朝向右上方。小石桥横跨远处水面。",
+      "ending": "红纸船停在拱桥入口前的明暗交界，船尖刚碰到桥影。",
+      "prompt": "subject_definitions:\nA single folded red paper boat with a small ivory fold on its bow.\n\nsummary:\n[reference generation] Create a 5-second cinematic video, 9:16. 一只红纸船顺着水流靠近石桥。\n\nretention_analysis:\nKeep the same red boat, folds, direction and scale. No text or logos.\n\ndetailed_description:\n手工纸艺微缩场景，雨后的青绿色小溪，一座灰石单拱桥。自然光线，柔和的水面倒影。\n[Shot 1] 船尖朝向右上方。平稳跟拍，保持船身清晰，水流速度自然。\nOpening composition: 红纸船在画面下方，船尖朝向右上方。小石桥横跨远处水面。\nAction: 镜头贴着水面从后侧跟随。纸船被一圈圈涟漪推着向桥洞滑去，船底留下一道细细的水纹。\nFinal composition: 红纸船停在拱桥入口前的明暗交界，船尖刚碰到桥影。\n\noverall_soundscape:\n水流轻响，树叶上的雨滴落进小溪。\n\nnon_diegetic_music:\nNone, natural synchronous sound only.",
+      "cut": false
+    },
+    {
+      "id": 2,
+      "duration_sec": 5,
+      "summary": "纸船缓缓穿过桥洞里的倒影。",
+      "opening": "红纸船停在拱桥入口前的明暗交界，船尖刚碰到桥影。",
+      "ending": "纸船仍在桥影里，船尖抵达出口一线浅金色的阳光，船身保持完整。",
+      "prompt": "subject_definitions:\nA single folded red paper boat with a small ivory fold on its bow.\n\nsummary:\n[reference generation] Create a 5-second cinematic video, 9:16. 纸船缓缓穿过桥洞里的倒影。\n\nretention_analysis:\nKeep the same red boat, folds, direction and scale. No text or logos.\n\ndetailed_description:\n手工纸艺微缩场景，雨后的青绿色小溪，一座灰石单拱桥。自然光线，柔和的水面倒影。\n[Shot 1] 船尖朝向右上方。平稳跟拍，保持船身清晰，水流速度自然。\nOpening composition: 红纸船停在拱桥入口前的明暗交界，船尖刚碰到桥影。\nAction: 沿同一方向跟拍，船身进入桥下的蓝灰色阴影。溪水的反光在石壁上轻轻摇动，红纸船从近处滑向桥洞另一端。\nFinal composition: 纸船仍在桥影里，船尖抵达出口一线浅金色的阳光，船身保持完整。\n\noverall_soundscape:\n水滴在石拱下回响，远处传来鸟鸣。\n\nnon_diegetic_music:\nNone, natural synchronous sound only.",
+      "cut": false
+    },
+    {
+      "id": 3,
+      "duration_sec": 5,
+      "summary": "红纸船漂进阳光里，一片黄叶落在它身旁。",
+      "opening": "纸船仍在桥影里，船尖抵达出口一线浅金色的阳光，船身保持完整。",
+      "ending": "远景里红纸船和唯一一片黄叶在溪流中央并排漂向右上方，石桥留在身后。",
+      "prompt": "subject_definitions:\nA single folded red paper boat with a small ivory fold on its bow.\n\nsummary:\n[reference generation] Create a 5-second cinematic video, 9:16. 红纸船漂进阳光里，一片黄叶落在它身旁。\n\nretention_analysis:\nKeep the same red boat, folds, direction and scale. No text or logos.\n\ndetailed_description:\n手工纸艺微缩场景，雨后的青绿色小溪，一座灰石单拱桥。自然光线，柔和的水面倒影。\n[Shot 1] 船尖朝向右上方。平稳跟拍，保持船身清晰，水流速度自然。\nOpening composition: 纸船仍在桥影里，船尖抵达出口一线浅金色的阳光，船身保持完整。\nAction: 镜头随船穿过明暗交界，逐渐拉远。船身全部回到阳光下之后，一片金黄的小叶子旋转着落到船旁水面，与它一起向前漂。\nFinal composition: 远景里红纸船和唯一一片黄叶在溪流中央并排漂向右上方，石桥留在身后。\n\noverall_soundscape:\n轻风吹拂树梢，叶子落水发出细微的轻响。\n\nnon_diegetic_music:\nNone, natural synchronous sound only.",
+      "cut": false
+    }
+  ]
+}

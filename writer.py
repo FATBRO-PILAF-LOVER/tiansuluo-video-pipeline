@@ -1,5 +1,6 @@
 """OpenAI-compatible writer selection and short-lived, offline llama.cpp runtime."""
 import os
+import json
 import socket
 import subprocess
 import time
@@ -148,7 +149,46 @@ def endpoint(instance_uuid):
     yield mode, url, config.LLM_MODEL, (config.LLM_API_KEY if mode == 'external' else '')
 
 
-def complete(system, user, *, instance_uuid=None, schema=None):
+def _stream_text(response, on_text):
+    """Use only completed local SSE events. Never use a partial message as a draft."""
+    text = ""
+    last_update = None
+    finished = False
+    for raw in response.iter_lines(chunk_size=256):
+        line = raw.decode("utf-8").strip()
+        if not line.startswith("data:"):
+            continue
+        event = line[5:].strip()
+        if event == "[DONE]":
+            finished = True
+            break
+        try:
+            chunk = json.loads(event)
+            if chunk.get("choices") == [] and "usage" in chunk:
+                continue
+            choice = chunk["choices"][0]
+            piece = choice.get("delta", {}).get("content") or ""
+            if not isinstance(piece, str):
+                raise TypeError()
+        except (ValueError, AttributeError, TypeError, KeyError, IndexError) as exc:
+            raise ValueError("本机编剧返回了无法识别的流式消息，未采用未完成的剧本") from exc
+        reason = choice.get("finish_reason")
+        if reason and reason != "stop":
+            raise ValueError("编剧输出被截断，请缩短输入后重试")
+        finished = finished or reason == "stop"
+        if piece:
+            text += piece
+            now = time.monotonic()
+            if last_update is None or now - last_update >= 1:
+                on_text(text)
+                last_update = now
+    if not finished or not text.strip():
+        raise RuntimeError("本机编剧连接中断，未采用不完整的剧本，也未重复请求")
+    on_text(text)
+    return text.strip()
+
+
+def complete(system, user, *, instance_uuid=None, schema=None, on_text=None):
     with endpoint(instance_uuid) as (mode, url, model, key):
         local = urlsplit(url).hostname in {"127.0.0.1", "::1", "localhost"}
         headers = {}
@@ -160,11 +200,23 @@ def complete(system, user, *, instance_uuid=None, schema=None):
         if schema and mode == "local":
             body["response_format"] = {"type": "json_schema", "json_schema": {
                 "name": "shot_plan", "strict": True, "schema": schema}}
+        streaming = mode == "local" and on_text is not None
+        if streaming:
+            body["stream"] = True
         with requests.Session() as http:
             http.trust_env = not local
             resp = http.post(url.rstrip("/") + "/chat/completions", headers=headers, json=body,
                              timeout=(10, int(os.getenv("TSSL_WRITER_TIMEOUT") or (1200 if mode=="local" else 480))),
-                             allow_redirects=False)
+                             allow_redirects=False, stream=streaming)
+            if streaming:
+                try:
+                    if resp.status_code == 200:
+                        if "application/json" not in resp.headers.get("Content-Type", "").lower():
+                            return _stream_text(resp, on_text)
+                        # A custom local engine may return a regular response to the same request.
+                        _ = resp.content
+                finally:
+                    resp.close()
         if resp.status_code != 200:
             raise RuntimeError(f"编剧接口返回 HTTP {resp.status_code}，请检查模型、上下文和服务端日志")
         try:

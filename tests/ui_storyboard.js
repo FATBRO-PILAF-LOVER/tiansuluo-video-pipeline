@@ -1,0 +1,93 @@
+// This file is injected only into the test harness. Never send a video request.
+const frame=document.querySelector("iframe");
+let step=-2, board, exported;
+fetch("/board-fixture").then(r=>r.json()).then(b=>{board=b;});
+const tick=setInterval(()=>{
+  const doc=frame.contentDocument;
+  const id=name=>doc.getElementById(name);
+  const find=label=>Array.from(doc.querySelectorAll("button")).find(b=>b.textContent.trim()===label&&!b.disabled&&!b.hidden);
+  const edit=(el,text)=>{el.value=text;el.dispatchEvent(new Event("input",{bubbles:true}));};
+  const field=name=>doc.querySelector('textarea[aria-label="'+name+'"]');
+  const shot=n=>doc.querySelectorAll("#editor .shot")[n];
+  const open=n=>{shot(n).open=true;shot(n).querySelector("button").click();};
+  const overflow=()=>doc.documentElement.scrollWidth>doc.documentElement.clientWidth+1;
+  const stop=msg=>{clearInterval(tick);fetch("/test-result",{method:"POST",body:msg});};
+  const check=(ok,msg)=>{if(!ok)throw new Error(msg);};
+  const modal=id("modal");
+  try{
+    if(!board||!id("writerSettings")?.onclick)return;
+    if(step===-2){
+      find("连续故事").click();
+      find("导入分镜").click();
+      check(!overflow(),"sample modal overflow");
+      find("试用三段示例").click();step++;
+    }else if(step===-1&&find("载入草稿 1")){
+      check(modal.textContent.includes("纸船过桥")&&modal.textContent.includes("3 段"),"wrong starter");
+      check(modal.scrollWidth<=modal.clientWidth+1,"sample overflow");
+      find("取消").click();step++;
+    }else if(step===0){
+      check(!id("idea").value,"cancel applied starter");
+      edit(id("idea"),"保留原来的草稿");
+      doc.querySelector(".cue-editor").open=true;
+      edit(id("cue-1"),"只出现一次");
+      check(!overflow(),"cue layout");
+      find("导入分镜").click();
+      const files=new DataTransfer();
+      files.items.add(new File([JSON.stringify(board)],"review.json",{type:"application/json"}));
+      id("storyFile").files=files.files;
+      id("storyFile").dispatchEvent(new Event("change"));
+      find("读取并预览").click();step++;
+    }else if(step===1&&find("载入草稿 2")){
+      check(modal.scrollWidth<=modal.clientWidth+1,"review overflow");
+      find("载入草稿 2").click();step++;
+    }else if(step===2&&shot(2)){
+      check(id("idea").value===board.outline,"wrong outline");
+      check(id("cue-1").value===board.cues[1],"lost cue");
+      check(!overflow(),"board overflow");
+      open(0);
+      check(!!modal.querySelector("input[type=checkbox]:checked"),"missing sync");
+      edit(field("收尾画面"),"小船靠在桥下右侧");
+      edit(field("动作与先后顺序"),"小船顺流前进");
+      find("保存修改").click();step++;
+    }else if(step===3&&shot(0)){
+      check(field("第 1 段提示词").value.includes("小船顺流前进"),"lost action");
+      const second=field("第 2 段提示词");
+      check(second.value.includes("Opening composition: 小船靠在桥下右侧"),"opening mismatch");
+      edit(second,second.value.replace("小船靠在桥下右侧","保留这句自定义开场"));
+      open(0);
+      check(!modal.querySelector("input[type=checkbox]"),"manual edit would be lost");
+      edit(field("收尾画面"),"小船漂到桥下");
+      find("保存修改").click();
+      check(field("第 2 段提示词").value.includes("保留这句自定义开场"),"manual edit overwritten");
+      shot(2).open=true;shot(2).querySelector("input[type=checkbox]").click();
+      open(1);
+      check(!modal.querySelector("input[type=checkbox]"),"would sync across cut");
+      id("close").click();
+      find("逐段预览").click();step++;
+    }else if(step===4&&modal.open&&find("第 2 段")){
+      find("第 2 段").click();
+      check(modal.querySelector("pre").textContent.includes("保留这句自定义开场"),"wrong preview");
+      id("close").click();
+      doc.addEventListener("click",e=>{
+        const a=e.target.closest("a[download]");
+        if(!a)return;
+        e.preventDefault();
+        frame.contentWindow.fetch(a.href).then(r=>r.json()).then(data=>{exported=data;});
+      },true);
+      find("导出分镜").click();step++;
+    }else if(step===5&&exported){
+      check(exported.segments[2].cut===true&&exported.cast_id===board.cast_id,"lost cut or role");
+      check(!exported.request_id&&!exported.source_job_id&&!exported.auto_plan,"leaked job settings");
+      find("草稿 1").click();
+      check(id("idea").value==="保留原来的草稿"&&id("cue-1").value==="只出现一次","lost first draft");
+      find("草稿 2").click();
+      frame.contentWindow.location.reload();step++;
+    }else if(step===6&&shot(0)){
+      check(field("第 2 段提示词").value.includes("保留这句自定义开场"),"lost edits after reload");
+      open(0);
+      check(modal.scrollWidth<=modal.clientWidth+1,"edit dialog overflow");
+      stop("ok");
+    }
+    if(id("modalError"))throw new Error(id("modalError").textContent.slice(0,100));
+  }catch(err){stop("step "+step+" "+err.message);}
+},120);

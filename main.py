@@ -5,6 +5,7 @@ import re
 import sys
 import time
 import uuid
+from pathlib import Path
 
 import requests
 
@@ -37,6 +38,23 @@ def selected(entries, actor, image):
     return [{"kind": "char", "folder": item["folder"], "image": image or next(iter(item["images"]), "")}]
 
 
+def read_board(name):
+    path = Path(name)
+    try:
+        if path.suffix.lower() != ".json" or not path.is_file():
+            raise ValueError("请指定本机分镜 JSON 文件")
+        with path.open("rb") as f:
+            raw = f.read(1024 * 1024 + 1)
+        if not 0 < len(raw) <= 1024 * 1024:
+            raise ValueError("分镜文件应为 1 MB 以内的非空 JSON")
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeError, RecursionError, json.JSONDecodeError) as exc:
+        raise ValueError("无法读取分镜，请检查文件和 UTF-8 JSON 格式") from exc
+    if not isinstance(data, dict) or data.get("format") != "tiansuluo.story.v1":
+        raise ValueError("请使用工作台导出的分镜文件")
+    return data
+
+
 def execute(args, client):
     base = f"http://127.0.0.1:{args.port}/api/"
     if args.job or args.draft:
@@ -47,13 +65,27 @@ def execute(args, client):
         if args.resume:
             request(client, url + "/resume", {})
         return request(client, url)
-    refs = selected(request(client, base+"characters")["characters"], args.character, args.image)
-    fields = dict(ref_images=refs, aspect_ratio=args.ratio)
-    if not (args.write_only or args.generate):
-        return request(client, base+"prompt/preview", dict(fields, theme=args.theme, script=args.theme))
+    if args.board:
+        board = request(client, base+"story/review", read_board(args.board))
+        if not args.generate:
+            return board
+        # Whitelist creative fields only. Never import a request ID, billing options or job state.
+        fields = {k: board[k] for k in ("story_title", "outline", "aspect_ratio", "ref_images",
+                                         "cast_id", "cues", "segments")}
+        fields.update(count=len(board["segments"]), seconds=board["segments"][0]["duration_sec"],
+                      auto_plan=False, transition="auto")
+    else:
+        refs = selected(request(client, base+"characters")["characters"], args.character, args.image)
+        fields = dict(ref_images=refs, aspect_ratio=args.ratio)
+        if not (args.write_only or args.generate):
+            return request(client, base+"prompt/preview", dict(fields, theme=args.theme, script=args.theme))
     if args.story:
         fields.update(outline=args.theme, count=args.story, seconds=args.seconds or 5)
-    else:
+        if args.cue:
+            fields["cues"] = [""] * args.story
+            for position, text in args.cue:
+                fields["cues"][int(position)-1] = text.strip()
+    elif not args.board:
         fields.update(theme=args.theme, duration_sec=args.seconds or 6)
     key = args.request_id or uuid.uuid4().hex
     if not re.fullmatch(r"[0-9a-f]{32}", key):
@@ -66,7 +98,7 @@ def execute(args, client):
             fields.update(auto_plan=True, transition="auto")
         elif args.raw:
             fields.update(script=args.theme)
-        return request(client, base + ("story/generate" if args.story else "generate"), fields)
+        return request(client, base + ("story/generate" if args.story or args.board else "generate"), fields)
     fields.update(mode="story" if args.story else "single")
     url = base+"drafts/"+key
     result = request(client, url, fields)
@@ -79,12 +111,15 @@ def execute(args, client):
 def arguments(argv=None):
     p = argparse.ArgumentParser(description="本机工作台命令行。默认仅预览角色绑定，生成需要明确指定 --generate。")
     p.add_argument("theme", nargs="?", help="主题或原文")
+    p.add_argument("--board", metavar="文件.json", help="核对已有分镜，配合 --generate 按原稿生成，跳过编剧")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--character", help="角色仓库名称或文件夹")
     p.add_argument("--image", help="该角色已有的图片文件名")
     p.add_argument("--story", type=int, choices=range(2, 7), help="连续故事的段数")
+    p.add_argument("--cue", nargs=2, action="append", metavar=("段号", "剧情"),
+                   help="为某一段指定剧情，可重复使用，其他段落由编剧衔接")
     p.add_argument("--seconds", type=int, help="单段秒数")
-    p.add_argument("--ratio", choices=["9:16", "16:9", "1:1"], default="9:16")
+    p.add_argument("--ratio", choices=["9:16", "16:9", "1:1"])
     p.add_argument("--quality", choices=["draft", "standard", "high"], default="standard")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--write-only", action="store_true", help="仅编剧，外部模型可能收费")
@@ -95,8 +130,14 @@ def arguments(argv=None):
     p.add_argument("--raw", action="store_true", help="单片按原文生成，跳过编剧")
     p.add_argument("--request-id", help="指定本次请求编号，供幂等调用")
     a = p.parse_args(argv)
-    if bool(a.job or a.draft) == bool(a.theme and a.theme.strip()):
+    if a.board is not None:
+        if (not a.board.strip() or a.theme is not None or a.write_only or a.job or a.draft or a.raw or
+                a.character is not None or a.image is not None or a.story or a.cue or
+                a.seconds is not None or a.ratio is not None):
+            p.error("--board 使用文件内的原分镜、角色和时长，请移除冲突参数")
+    elif bool(a.job or a.draft) == bool(a.theme and a.theme.strip()):
         p.error("请输入主题，或单独指定 --job / --draft")
+    a.ratio = a.ratio or "9:16"
     if a.resume and not a.job:
         p.error("--resume 需要 --job")
     if a.raw and (a.story or not a.generate):
@@ -105,6 +146,13 @@ def arguments(argv=None):
         p.error("--request-id 仅用于提交编剧或生成")
     if a.story and not (a.generate or a.write_only):
         p.error("--story 需要 --write-only 或 --generate")
+    positions = set()
+    for position, text in a.cue or []:
+        if not a.story or position not in {str(i) for i in range(1, a.story+1)}:
+            p.error("--cue 需要 --story，且段号从 1 开始并且不能超过总段数")
+        if position in positions or not 1 <= len(text.strip()) <= 160:
+            p.error("每段只能指定一次剧情，请输入 1 到 160 个字")
+        positions.add(position)
     return a
 
 
