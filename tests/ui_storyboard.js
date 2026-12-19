@@ -7,6 +7,7 @@ const tick=setInterval(()=>{
   const id=name=>doc.getElementById(name);
   const find=label=>Array.from(doc.querySelectorAll("button")).find(b=>b.textContent.trim()===label&&!b.disabled&&!b.hidden);
   const edit=(el,text)=>{el.value=text;el.dispatchEvent(new Event("input",{bubbles:true}));};
+  const setSeconds=(name,n)=>{const el=id(name);el.value=String(n);el.dispatchEvent(new Event("change",{bubbles:true}));};
   const field=name=>doc.querySelector('textarea[aria-label="'+name+'"]');
   const shot=n=>doc.querySelectorAll("#editor .shot")[n];
   const open=n=>{shot(n).open=true;shot(n).querySelector("button").click();};
@@ -17,7 +18,18 @@ const tick=setInterval(()=>{
   try{
     if(!board||!id("writerSettings")?.onclick)return;
     if(step===-2){
+      check(!overflow(),"single duration overflow");
+      find("15 秒").click();
+      check(id("singleSeconds").value==="15","single preset ignored");
+      setSeconds("singleSeconds",13);
+      check(id("singleSeconds").value==="13","single custom time ignored");
       find("连续故事").click();
+      setSeconds("shotSeconds0",24);
+      setSeconds("shotSeconds1",24);
+      check(doc.querySelector(".timing .warn")&&id("storyTotal").textContent==="共 58 秒","missing limit warning");
+      const uniform=doc.querySelector('select[aria-label="统一时长"]');
+      uniform.value="6";uniform.dispatchEvent(new Event("change"));
+      check(id("storyTotal").textContent==="共 24 秒"&&!overflow(),"uniform duration failed");
       find("导入分镜").click();
       check(!overflow(),"sample modal overflow");
       find("试用三段示例").click();step++;
@@ -43,6 +55,11 @@ const tick=setInterval(()=>{
     }else if(step===2&&shot(2)){
       check(id("idea").value===board.outline,"wrong outline");
       check(id("cue-1").value===board.cues[1],"lost cue");
+      setSeconds("shotSeconds1",12);
+      setSeconds("shotSeconds2",7);
+      check(id("storyTotal").textContent==="共 24 秒","mistimed storyboard");
+      check(field("第 2 段提示词").value.includes("Create a 12-second"),"stale timing header");
+      check(id("cue-2").closest("label").textContent.includes("17–24 秒"),"wrong cue offset");
       check(!overflow(),"board overflow");
       open(0);
       check(!!modal.querySelector("input[type=checkbox]:checked"),"missing sync");
@@ -76,6 +93,7 @@ const tick=setInterval(()=>{
       },true);
       find("导出分镜").click();step++;
     }else if(step===5&&exported){
+      check(exported.segments.map(x=>x.duration_sec).join(",")==="5,12,7","changed duration on export");
       check(exported.segments[2].cut===true&&exported.cast_id===board.cast_id,"lost cut or role");
       check(!exported.request_id&&!exported.source_job_id&&!exported.auto_plan,"leaked job settings");
       find("草稿 1").click();
@@ -83,6 +101,7 @@ const tick=setInterval(()=>{
       find("草稿 2").click();
       frame.contentWindow.location.reload();step++;
     }else if(step===6&&shot(0)){
+      check(id("shotSeconds1").value==="12"&&id("storyTotal").textContent==="共 24 秒","lost times on refresh");
       check(field("第 2 段提示词").value.includes("保留这句自定义开场"),"lost edits after reload");
       open(0);
       check(modal.scrollWidth<=modal.clientWidth+1,"edit dialog overflow");

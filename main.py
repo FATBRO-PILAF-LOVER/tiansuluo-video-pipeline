@@ -81,6 +81,8 @@ def execute(args, client):
             return request(client, base+"prompt/preview", dict(fields, theme=args.theme, script=args.theme))
     if args.story:
         fields.update(outline=args.theme, count=args.story, seconds=args.seconds or 5)
+        if args.durations:
+            fields.update(durations=args.durations, seconds=args.durations[0])
         if args.cue:
             fields["cues"] = [""] * args.story
             for position, text in args.cue:
@@ -118,7 +120,8 @@ def arguments(argv=None):
     p.add_argument("--story", type=int, choices=range(2, 7), help="连续故事的段数")
     p.add_argument("--cue", nargs=2, action="append", metavar=("段号", "剧情"),
                    help="为某一段指定剧情，可重复使用，其他段落由编剧衔接")
-    p.add_argument("--seconds", type=int, help="单段秒数")
+    p.add_argument("--seconds", type=int, help="单片秒数或故事中每段统一的秒数")
+    p.add_argument("--durations", metavar="秒,秒,…", help="逐段指定故事时长，如 --story 3 --durations 5,12,7")
     p.add_argument("--ratio", choices=["9:16", "16:9", "1:1"])
     p.add_argument("--quality", choices=["draft", "standard", "high"], default="standard")
     mode = p.add_mutually_exclusive_group()
@@ -146,6 +149,17 @@ def arguments(argv=None):
         p.error("--request-id 仅用于提交编剧或生成")
     if a.story and not (a.generate or a.write_only):
         p.error("--story 需要 --write-only 或 --generate")
+    if a.seconds is not None and a.seconds < (4 if a.story else 1):
+        p.error("单片至少 1 秒，连续故事每段至少 4 秒")
+    if a.durations is not None:
+        if not a.story or a.seconds is not None or a.board:
+            p.error("--durations 仅用于 --story，不能同时提供 --seconds 或 --board")
+        values = [t.strip() for t in a.durations.split(",")]
+        if len(values) != a.story or not all(re.fullmatch(r"[0-9]{1,2}", v) for v in values):
+            p.error("请按段数填写逗号分隔的整秒时长")
+        a.durations = list(map(int, values))
+        if min(a.durations) < 4 or sum(a.durations) > 48:
+            p.error("每段至少 4 秒，总时长最多 48 秒")
     positions = set()
     for position, text in a.cue or []:
         if not a.story or position not in {str(i) for i in range(1, a.story+1)}:

@@ -66,7 +66,7 @@ class TimelineTests(Isolated):
     def test_rc4_draft_digest_does_not_change(self):
         key = "7"*32
         body = {"mode":"single", "theme":"春天"}
-        raw = s.DraftRequest(**body).model_dump_json(exclude={"cues"})
+        raw = s.DraftRequest(**body).model_dump_json(exclude={"cues", "durations"})
         digest = hashlib.sha256(raw.encode()).hexdigest()
         old = dict(digest=digest, status="done", result={"script":"原稿"})
         s._put_draft(s._draft_file(key),old)

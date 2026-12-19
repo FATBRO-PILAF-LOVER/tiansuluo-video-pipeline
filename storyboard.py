@@ -53,8 +53,5 @@ def review(board: Board):
     for i, shot in enumerate(data["segments"], 1):
         if shot["id"] != i:
             raise ValueError("请按从 1 开始的分镜顺序排列")
-        # The editor supports uniform duration for all shots in a storyboard.
-        if shot["duration_sec"] != board.segments[0].duration_sec:
-            raise ValueError("请在导入前统一每段时长")
         shot["prompt"] = cast.bind(shot["prompt"], entries, board.outline)
     return data

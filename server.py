@@ -26,7 +26,7 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 import config
 import cast
@@ -55,7 +55,7 @@ async def lifespan(app):
         watchdog.stop()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.5", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.6", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -279,7 +279,8 @@ class StoryGenerateRequest(VideoRequest):
     segments: list[dict] = Field(default_factory=list, max_length=6)
     auto_plan: bool = False
     count: int = Field(4, ge=2, le=6)
-    seconds: int = Field(5, ge=4, le=10)
+    seconds: int = Field(5, ge=4, le=48)
+    durations: list[StrictInt] = Field(default_factory=list, max_length=6)
     source_job_id: str = Field("", pattern="^[a-f0-9]{32}$|^$")
     reuse_count: int = Field(0, ge=0, le=5)
     cues: list[str] = Field(default_factory=list, max_length=6)
@@ -298,7 +299,8 @@ class OptimizeRequest(ReferenceHints):
 class StoryOptimizeRequest(ReferenceHints):
     outline: str
     count: int = Field(3, ge=2, le=6)
-    seconds: int = Field(6, ge=4, le=10)
+    seconds: int = Field(6, ge=4, le=48)
+    durations: list[StrictInt] = Field(default_factory=list, max_length=6)
     cues: list[str] = Field(default_factory=list, max_length=6)
 
 
@@ -569,6 +571,9 @@ def capabilities():
     return {"version": app.version, "writer": writer.status(),
             "video": "direct" if config.COMFYUI_BASE_URL else ("autodl" if ac.TOKEN else "unconfigured"),
             "max_seconds": config.TOTAL_DURATION_MAX,
+            "min_story_seconds": config.STORY_SEGMENT_DURATION_MIN,
+            "max_story_seconds": config.STORY_SEGMENT_DURATION_MAX,
+            "story_limit": config.STORY_TOTAL_DURATION_MAX,
             "workflow": m3.profile_name(), "max_images": m3.image_limit(),
             "profile": profiles.selected(), "motion": profiles.selected() == "h3",
             "writer_setup": _installer.snapshot(),
@@ -603,10 +608,9 @@ def _write_script(req, story=False, progress=None):
     text = (req.outline if story else req.theme).strip()
     if not text or (req.kinds and len(req.kinds) != req.ref_image_count):
         raise HTTPException(400, "请检查主题及参考图数量")
-    if story and req.count * req.seconds > config.STORY_TOTAL_DURATION_MAX:
-        raise HTTPException(400, "故事总时长不能超过 48 秒")
     try:
         if story:
+            m1.shot_lengths(req.count, req.seconds, req.durations)
             m1.timeline_cues(req.cues, req.count)
         entries, _ = cast.prepare(req.ref_images)
         if not entries and req.ref_image_count:
@@ -627,7 +631,8 @@ def _write_script(req, story=False, progress=None):
             common = {"cast_id": cast.fingerprint(entries) if req.ref_images else "",
                       "writer": writer.status(), "cast": entries}
             if story:
-                data = m1.generate_story_segments(text, count=req.count, seconds=req.seconds, cues=req.cues, **kwargs)
+                data = m1.generate_story_segments(text, count=req.count, seconds=req.seconds, cues=req.cues,
+                                                  durations=req.durations, **kwargs)
                 return {**data, **common}
             script = m1.generate_script(text, duration=req.duration_sec, **kwargs)
             result = {**m1.parse_script_to_segments(script), **common}
@@ -675,8 +680,9 @@ class DraftRequest(ReferenceHints):
     outline: str = ""
     duration_sec: int | None = Field(default=None, ge=1, le=config.TOTAL_DURATION_MAX)
     count: int = Field(4, ge=2, le=6)
-    seconds: int = Field(5, ge=4, le=10)
+    seconds: int = Field(5, ge=4, le=48)
     cues: list[str] = Field(default_factory=list, max_length=6)
+    durations: list[StrictInt] = Field(default_factory=list, max_length=6)
 
 
 _draft_lock = threading.Lock()
@@ -745,13 +751,17 @@ def _draft_worker(path, record, req):
 def start_draft(draft_id: str, req: DraftRequest):
     """Persist a writing attempt independently of the browser's HTTP connection."""
     path = _draft_file(draft_id)
-    if req.cues:
-        try:
-            m1.timeline_cues(req.cues, req.count if req.mode == "story" else 0)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-    # Preserve rc.4 draft identifiers for requests without shot-specific directions.
-    digest = hashlib.sha256(req.model_dump_json(exclude=None if req.cues else {"cues"}).encode()).hexdigest()
+    try:
+        if req.mode == "story":
+            m1.shot_lengths(req.count, req.seconds, req.durations)
+            m1.timeline_cues(req.cues, req.count)
+        elif req.durations or req.cues:
+            raise ValueError("单片请使用单片时长和画面描述")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    # Empty fields introduced in later versions must not invalidate old IDs.
+    omitted = {k for k in ("cues", "durations") if not getattr(req, k)}
+    digest = hashlib.sha256(req.model_dump_json(exclude=omitted).encode()).hexdigest()
     with _draft_lock:
         if path in _unsaved_drafts or path.exists():
             record = _get_draft(path)
@@ -954,10 +964,11 @@ def _enqueue(req, story):
             if story and req.auto_plan:
                 if req.reuse_count or req.source_job_id or req.segments or not req.outline.strip():
                     raise ValueError("自动成片只需要故事主题和分段参数，请勿同时提交已有分镜")
-                if req.count * req.seconds > config.STORY_TOTAL_DURATION_MAX:
-                    raise ValueError("故事总时长不能超过 48 秒")
+                m1.shot_lengths(req.count, req.seconds, req.durations)
             elif story:
                 m1.validate_segments(req.segments)
+                if req.durations and req.durations != [seg["duration_sec"] for seg in req.segments]:
+                    raise ValueError("逐段时长与分镜不一致，未提交")
                 previous_paths, previous_clips = _reusable(req, entries)
             template = m3.load_workflow_template()
             m3.validate_template(template, len(paths), "frame" in _links(req))
@@ -972,6 +983,7 @@ def _enqueue(req, story):
                 if not themes:
                     raise ValueError("主题不能为空")
                 if req.script.strip():
+                    m1.check_duration_header(req.script, req.duration_sec)
                     cast.bind(req.script, entries, req.theme)
             if not config.COMFYUI_BASE_URL and not ac.TOKEN:
                 raise ValueError("请先设置 TSSL_COMFYUI_URL 或 AutoDL 凭据，再提交视频")
@@ -1129,7 +1141,8 @@ def _make_plans(job_id, job, req, entries, uid=None):
         _save(job_id, status="writing", message=f"编剧正在把主题拆为 {req.count} 段")
         with _writer:
             film = m1.generate_story_segments(req.outline, entries=entries, count=req.count, cues=req.cues,
-                                              seconds=req.seconds, ratio=req.aspect_ratio, instance_uuid=uid,
+                                              seconds=req.seconds, durations=req.durations,
+                                              ratio=req.aspect_ratio, instance_uuid=uid,
                                               progress=report)
         themes = [seg["summary"] for seg in film["segments"]]
         _save(job_id, story=film, themes=themes,
@@ -1221,6 +1234,7 @@ def _pipeline(job_id, job):
                 if entries != current:
                     raise ValueError("排队期间角色或参考图已修改，未提交")
                 ratio = client.resolve_aspect(req.aspect_ratio)
+                client.validate_lengths([plan["duration_sec"] for plan in job["plans"][i:]])
                 models = profiles.resolve_wan_models(template, client) if profiles.selected() == "wan22" else {}
                 images = [m3.upload_image_to_server(client, p) for p in local]
                 _save(job_id, uploaded=images, ratio=ratio, models=models)

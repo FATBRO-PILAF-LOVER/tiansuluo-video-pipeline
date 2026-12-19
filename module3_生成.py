@@ -77,6 +77,11 @@ class ComfyUIClient:
         r = self._read(f"/object_info/{node}", timeout=20)
         r.raise_for_status()
         fields = r.json()[node]["input"]
+        # Read from the same live node as the aspect choices. An advertised
+        # maximum is not a guarantee of available VRAM, so keep the local cap.
+        seconds = fields.get("required", {}).get("seconds") or fields.get("optional", {}).get("seconds")
+        self._seconds_spec = (seconds[1] if isinstance(seconds, list) and len(seconds) >= 2
+                              and isinstance(seconds[1], dict) else {})
         for group in ("required", "optional"):
             spec = fields.get(group, {}).get("aspect_ratio")
             if not spec:
@@ -88,6 +93,17 @@ class ComfyUIClient:
                         rf"(?<![\d:]){re.escape(ratio)}(?![\d:])", option.replace(" ", "")):
                     return option
         raise ValueError(f"H3 节点未公布 {ratio} 画幅，已停止提交，请检查节点选项")
+
+    def validate_lengths(self, values):
+        """Check every planned clip before spending time rendering the first."""
+        spec = getattr(self, "_seconds_spec", {})
+        minimum = spec.get("min", 1)
+        maximum = spec.get("max", config.TOTAL_DURATION_MAX)
+        if not all(isinstance(n, (int, float)) for n in (minimum, maximum)):
+            raise ValueError("H3 节点返回的时长限制无效，未提交视频")
+        for seconds in values:
+            if not minimum <= seconds <= maximum:
+                raise ValueError(f"所选 {seconds} 秒超出视频服务支持的 {minimum:g}–{maximum:g} 秒范围，未提交视频")
 
     def queue_idle(self):
         r = self.session.get(f"{self.base_url}/queue", timeout=10)

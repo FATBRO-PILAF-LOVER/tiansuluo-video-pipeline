@@ -22,6 +22,31 @@ def _schema(count):
                                  "minItems": count, "maxItems": count}})
 
 
+# Only the local engine enforces a JSON schema. A single clip needs no story
+# title, recurring motif, multi-shot arc or intermediate continuity plan.
+_SINGLE_FIELDS = ("summary", "setting", "start_frame", "action", "camera", "end_frame", "sound")
+_SINGLE_DIRECTOR = """Direct ONE continuous video shot. Answer only the requested JSON.
+summary: one short Chinese sentence, using the supplied names. Other fields: concise English.
+Keep exact actors, order, direction, repetitions and anatomy. Keep props separate unless asked.
+One instance per character even on a multi-view sheet. Refer to <Subject 1> etc, never Picture tags.
+setting: place and style. start_frame: visible positions before the action. action: 20–45 words describing the requested movement only. camera: framing and one move at most. end_frame: final positions after the action. sound: synchronized audio. No captions or speech unless requested."""
+
+
+def _single_plan(raw):
+    try:
+        obj = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("本机编剧没有返回完整的单片剧本") from exc
+    if not isinstance(obj, dict):
+        raise ValueError("单片剧本格式错误")
+    # A custom local endpoint may still implement the original story schema.
+    if "segments" in obj:
+        return _parse_plan(raw, 1)
+    fields = {k: _clean_text(obj.get(k), k) for k in _SINGLE_FIELDS}
+    return {"title": fields["summary"], "setting": fields.pop("setting"), "motif": "",
+            "start_frame": fields.pop("start_frame"), "segments": [fields]}
+
+
 def _clean_text(value, field):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"编剧没有返回有效的 {field}")
@@ -130,12 +155,40 @@ def _finished_segments(text):
     return n
 
 
-def _draft(theme, entries, count, seconds, ratio, instance_uuid, cues=None, progress=None):
+def shot_lengths(count, seconds, durations=None):
+    """A timing plan is authoritative for the writer, rendering and billing preflight."""
+    if type(count) is not int or not config.STORY_SEGMENT_MIN <= count <= config.STORY_SEGMENT_MAX:
+        raise ValueError("故事需要 2–6 段")
+    values = durations if durations else [seconds] * count
+    if not isinstance(values, list) or len(values) != count:
+        raise ValueError("逐段时长的数量须与分段数量一致")
+    low, high = config.STORY_SEGMENT_DURATION_MIN, config.STORY_SEGMENT_DURATION_MAX
+    if high < low:
+        raise ValueError("当前工作流的时长上限低于连续故事的单段下限")
+    for index, duration in enumerate(values, 1):
+        if type(duration) is not int or not low <= duration <= high:
+            raise ValueError(f"第 {index} 段时长必须为 {low}–{high} 整秒")
+    if sum(values) > config.STORY_TOTAL_DURATION_MAX:
+        raise ValueError(f"故事共 {sum(values)} 秒，超过 {config.STORY_TOTAL_DURATION_MAX} 秒上限")
+    return values
+
+
+def _draft(theme, entries, count, seconds, ratio, instance_uuid, cues=None, progress=None, durations=None):
     rows = cast.definitions(entries, theme)
-    system = _DIRECTOR
+    single = count == 1 and writer.provider() == "local"
+    system = _SINGLE_DIRECTOR if single else _DIRECTOR
     if any(_is_default_subject(row) for row in rows):
         system += ("\n安全约束（不要把安全示例写进故事）：" + config.CONTENT_REDLINE
                    + "\n" + config.CHARACTER_NAME + " 的动作边界（只有剧情需要才做）：" + config.ACTION_GUIDE)
+    if single:
+        user = json.dumps({"story_idea": theme, "cast_and_location": rows,
+                           "delivery": f"{seconds}s, {ratio}"}, ensure_ascii=False)
+        raw = writer.complete(system, user, instance_uuid=instance_uuid,
+                              schema=_object(dict.fromkeys(_SINGLE_FIELDS, {"type":"string"})),
+                              on_text=(lambda text: progress(len(text), 0)) if progress else None)
+        plan = _single_plan(raw)
+        fixes = _align_actions(plan, rows)
+        return {**_render(plan, rows, seconds, ratio), "adjustments": fixes}
     if count > 1:
         system += ("\n连续镜头必须保持事件顺序。先在心中分清起始状态、触发动作和结果。"
                    "setting 和 motif 只写不变的环境与材质，不写会变化的亮灭、开合、姿态或位置。"
@@ -152,12 +205,14 @@ def _draft(theme, entries, count, seconds, ratio, instance_uuid, cues=None, prog
                    "其余分段只补足过渡，不能提前、重复或撤销指定事件。")
         arc = ["【指定】" + cue if cue else "Bridge the specified shots in chronological order."
                for cue in cues]
+    timing = (", ".join(f"clip {i}: {sec}s" for i, sec in enumerate(durations, 1))
+              if durations else f"{seconds}s each")
     user = json.dumps({
         "story_idea": theme,
         "cast_and_location": rows,
         "timeline": {str(i): task for i, task in enumerate(arc, 1)},
         "continuity": "Follow the user's specified timing first. Describe the result of each event only after it happens. No invented contact, impacts or extra reactions.",
-        "delivery": f"{count} clips, {seconds}s each, {ratio}. Chinese titles and summaries. All other fields in English.",
+        "delivery": f"{count} clips, {timing}, {ratio}. Chinese titles and summaries. All other fields in English.",
     }, ensure_ascii=False)
     def on_text(text):
         progress(len(text), min(count, _finished_segments(text)))
@@ -166,10 +221,10 @@ def _draft(theme, entries, count, seconds, ratio, instance_uuid, cues=None, prog
                           on_text=on_text if progress else None)
     plan = _parse_plan(raw, count)
     fixes = _align_actions(plan, rows)
-    return {**_render(plan, rows, seconds, ratio), "adjustments": fixes}
+    return {**_render(plan, rows, seconds, ratio, durations=durations), "adjustments": fixes}
 
 
-def _render(plan, definitions, seconds, ratio):
+def _render(plan, definitions, seconds, ratio, *, durations=None):
     start = plan["start_frame"]
     segments = []
     settings = plan["setting"]
@@ -178,15 +233,16 @@ def _render(plan, definitions, seconds, ratio):
         row.split(">")[0] + "> (appears in [Shot 1]): fully_preserved - preserve the defined features, materials and colors."
         for row in definitions if row.startswith("<Subject "))
     for i, beat in enumerate(plan["segments"], 1):
+        length = durations[i-1] if durations else seconds
         end = beat["end_frame"]
         # Later beats describe the object's new position and apparent size. Repeating its
         # initial scale here made distant objects jump back into the foreground.
-        context = (settings + " " + plan["motif"]) if i == 1 else settings
+        context = (settings + " " + plan["motif"]).strip() if i == 1 else settings
         script = f"""subject_definitions:
 {cast_block}
 
 summary:
-[reference generation] Create a {seconds}-second cinematic video, {ratio}. {beat['summary']}
+[reference generation] Create a {length}-second cinematic video, {ratio}. {beat['summary']}
 
 retention_analysis:
 {retention}\nPreserve character proportions, face, colors and materials. Follow the changing distance and scale in the action. Show only the actual scene, with no text, no duplicate subjects or turnarounds.
@@ -203,7 +259,7 @@ overall_soundscape:
 
 non_diegetic_music:
 None, natural synchronous sound only."""
-        segments.append({"id": i, "duration_sec": seconds, "summary": beat["summary"],
+        segments.append({"id": i, "duration_sec": length, "summary": beat["summary"],
                          "opening": start, "ending": end, "prompt": script})
         start = end
     return {"story_title": plan["title"], "total_segments": len(segments),
@@ -222,17 +278,13 @@ def generate_script(theme, ref_image_count=0, *, kinds=None, instance_uuid=None,
 
 
 def generate_story_segments(outline, ref_image_count=0, *, kinds=None, instance_uuid=None,
-                            entries=None, count=3, seconds=6, ratio="9:16", cues=None, progress=None):
+                            entries=None, count=3, seconds=6, ratio="9:16", cues=None, progress=None,
+                            durations=None):
     if entries is None:
         entries = cast.for_count(ref_image_count, kinds)
-    if not config.STORY_SEGMENT_MIN <= count <= config.STORY_SEGMENT_MAX:
-        raise ValueError("故事需要 2–6 段")
-    if not config.STORY_SEGMENT_DURATION_MIN <= seconds <= config.STORY_SEGMENT_DURATION_MAX:
-        raise ValueError("每段需要 4–10 秒")
-    if count * seconds > config.STORY_TOTAL_DURATION_MAX:
-        raise ValueError("故事总时长不能超过 48 秒")
+    shot_lengths(count, seconds, durations)
     cues = timeline_cues(cues, count)
-    result = _draft(outline, entries, count, seconds, ratio, instance_uuid, cues, progress)
+    result = _draft(outline, entries, count, seconds, ratio, instance_uuid, cues, progress, durations)
     validate_segments(result["segments"])
     return result
 
@@ -255,16 +307,21 @@ def save_script(script, path=None):
 def validate_segments(segments):
     if not isinstance(segments, list) or not config.STORY_SEGMENT_MIN <= len(segments) <= config.STORY_SEGMENT_MAX:
         raise ValueError("故事需要 2–6 段")
-    total = 0
+    values = []
     for i, seg in enumerate(segments, 1):
         if not isinstance(seg, dict) or not isinstance(seg.get("prompt"), str) or not seg["prompt"].strip():
             raise ValueError(f"第 {i} 段缺少剧本")
         duration = seg.get("duration_sec")
-        if type(duration) is not int or not config.STORY_SEGMENT_DURATION_MIN <= duration <= config.STORY_SEGMENT_DURATION_MAX:
-            raise ValueError(f"第 {i} 段时长必须为 4–10 整秒")
-        total += duration
-    if total > config.STORY_TOTAL_DURATION_MAX:
-        raise ValueError(f"故事共 {total} 秒，超过 {config.STORY_TOTAL_DURATION_MAX} 秒上限")
+        values.append(duration)
+        check_duration_header(seg["prompt"], duration, f"第 {i} 段")
+    shot_lengths(len(values), None, values)
+
+
+def check_duration_header(script, seconds, label="单片"):
+    # Only interpret the workbench's own header. The user's prose is opaque.
+    declared = re.findall(r"^\[reference generation\] Create a (\d+)-second cinematic video,", script, re.M)
+    if seconds is not None and any(int(x) != seconds for x in declared):
+        raise ValueError(f"{label}提示词中的时长和所选秒数不一致，请核对后再生成")
 
 
 def attach_start_frame(script, number):

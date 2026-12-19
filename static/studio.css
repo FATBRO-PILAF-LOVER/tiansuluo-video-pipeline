@@ -93,6 +93,32 @@ textarea.idea,.idea:focus{padding:0;border:0!important;box-shadow:none!important
 .thumbdesc{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .options{display:grid;gap:13px;grid-template-columns:1.35fr .9fr 1fr}
 .options.story{grid-template-columns:1.2fr .86fr 1fr 1fr}
+.options:not(.story){grid-template-columns:1fr 1fr}
+.timing{display:grid;gap:11px;padding:13px 15px;border:1px solid #d7e4db;border-radius:15px;background:#f5f9f5;color:var(--green);font-size:14px}
+.timing strong{font-variant-numeric:tabular-nums}
+.timing .small{font-weight:400;font-size:12px}
+.timing select{height:35px;min-width:0;width:100%;padding:5px 8px;background:#fff;font-size:14px}
+.timing #singleSeconds{width:98px;max-width:38%;border-color:#adcabb;font-weight:650}
+.timing-presets{display:flex;gap:7px;flex-wrap:wrap}
+.timing button.time-preset{flex:1;min-width:0;white-space:nowrap;font-size:13px;padding:7px 2px;border-radius:9px;background:#fff;border:1px solid #dbe5dd;color:var(--green)}
+.timing button.time-preset[aria-pressed=true]{background:var(--green);border-color:var(--green);color:white}
+.timing button.time-preset:hover{border-color:var(--green)}
+.timing-grid{display:grid;grid-template-columns:repeat(var(--shots),minmax(0,1fr));gap:10px}
+.timing-grid:has(>:nth-child(5)){--shots:3!important}
+.timing-shot{display:grid;gap:4px;min-width:0;font-size:13px;color:#385e51}
+.timing-shot .small{font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.timing-track{display:flex;gap:3px;border-radius:5px;overflow:hidden}
+.timing-part{height:6px;background:#2b6454}
+.timing-part:nth-child(2n){background:#88b299}
+.timing-part:nth-child(3n){background:#c99d46}
+.timing-part:nth-child(4n){background:#5d8e85}
+@media(max-width:520px){
+ .timing{padding:11px;gap:10px}
+ .timing .row{gap:6px}
+ .timing-presets{gap:4px}
+ .timing button.time-preset{font-size:12px}
+ .timing-grid,.timing-grid:has(>:nth-child(5)){grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 .options .caption{font-weight:560;font-size:13px;color:var(--muted)}
 .settings{border-top:1px solid var(--line);padding-top:17px;display:grid;gap:11px}
 .settings>div{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}

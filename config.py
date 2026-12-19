@@ -97,7 +97,7 @@ RESOLUTION = "768p"      # H3 开源权重最高 768p
 STORY_SEGMENT_MIN = 2        # 故事最少拆段数（LLM 决定段数，此为下限）
 STORY_SEGMENT_MAX = 6        # 故事最多拆段数（防 LLM 拆出几十段烧钱）
 STORY_SEGMENT_DURATION_MIN = 4   # 单段最短秒数（故事模式）
-STORY_SEGMENT_DURATION_MAX = 10  # 单段最长秒数（故事模式）
+STORY_SEGMENT_DURATION_MAX = min(TOTAL_DURATION_MAX, 48)  # 受视频服务与故事总时长共同限制
 STORY_TOTAL_DURATION_MAX = 48    # 故事成片总时长上限（秒），超出则提醒/截断
 
 # 轮询间隔
