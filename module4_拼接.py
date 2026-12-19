@@ -13,6 +13,7 @@ import tempfile
 import re
 
 import config
+from local_files import publish
 
 
 def _ffmpeg_path():
@@ -90,7 +91,7 @@ def replace_audio(source, track, output_path):
         if (not after["audio"] or abs(after["seconds"] - length) > .1
                 or any(before[k] != after[k] for k in ("width", "height", "frames"))):
             raise ValueError("配乐版与原片时长或画面不符，已保留原片")
-        os.replace(target, output_path)
+        publish(target, output_path)
         return after
 
 
@@ -103,7 +104,7 @@ def end_frame(path):
           "-map", "0:v:0", "-an", "-update", "1", tmp])
     if not os.path.isfile(tmp) or not os.path.getsize(tmp):
         raise RuntimeError("无法提取上一段的尾帧")
-    os.replace(tmp, result)
+    publish(tmp, result)
     return result
 
 
@@ -118,6 +119,31 @@ def delivery_size(width, height, ratio=None):
     if not multiple:
         raise ValueError("画面过小，无法适配目标画幅")
     return x * multiple, y * multiple
+
+
+def _output_frames(clip, fps):
+    duration = clip["frames"] / clip["fps"] if clip.get("fps") else clip["seconds"]
+    return max(1, round(fps * duration))
+
+
+def chapter_starts(clips, media):
+    """Derive chapter offsets from the exact frame counts used by concat_shots.
+
+    Older records may lack timing metadata. Never guess a cut from requested seconds.
+    """
+    if not media or not clips or len(clips) < 2:
+        return []
+    try:
+        fps = media["fps"]
+        if fps <= 0:
+            return []
+        offsets, cursor = [], 0
+        for clip in clips:
+            offsets.append(cursor / fps)
+            cursor += _output_frames(clip, fps)
+        return offsets if cursor == media["frames"] else []
+    except (KeyError, AttributeError, ValueError, TypeError, OverflowError):
+        return []
 
 
 def concat_shots(shot_paths, output_path=None, fps=24, width=None, height=None, *, ratio=None, clips=None):
@@ -141,7 +167,7 @@ def concat_shots(shot_paths, output_path=None, fps=24, width=None, height=None, 
                f"crop={width}:{height}" if delta < .05 else
                f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
-        frames = max(1, round(fps * (info["frames"] / info["fps"] if info["fps"] else info["seconds"])))
+        frames = _output_frames(info, fps)
         samples = round(frames * rate / fps)
         filters.append(f"[{i}:v:0]setpts=PTS-STARTPTS,fps={fps},{fit},setsar=1,format=yuv420p,"
                        f"tpad=stop=1:stop_mode=clone,trim=end_frame={frames},setpts=N/({fps}*TB)[v{i}]")
@@ -158,7 +184,7 @@ def concat_shots(shot_paths, output_path=None, fps=24, width=None, height=None, 
               "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "16",
               "-preset", "veryfast", "-threads", "4", "-pix_fmt", "yuv420p",
               "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", target])
-        os.replace(target, output_path)
+        publish(target, output_path)
     return output_path
 
 

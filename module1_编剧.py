@@ -59,6 +59,7 @@ def _parse_plan(raw, count):
 _DIRECTOR = """You direct short original films with visually distinct, causal beats. Output a single valid JSON object only.
 The user supplies a theme, a cast and a timeline. Preserve the cast exactly. The same character may appear at several angles on one reference sheet. Show one copy per character. Respect the physical limits in the description.
 Plan the whole arc BEFORE writing the shots. Each segment must advance the plot with a new visible event. Reserve the biggest action for the assigned climax, then show its consequence. Never resolve the story early. Never pad time by repeating a reaction. Follow the specified sequence.
+Keep each prop and each character physically separate. Keep the full face and the important prop inside the frame. Preserve the same side of the action axis across continuous shots. Do not reveal the result of a later event in the setting, the object description or an earlier shot. The last shot must contain a new visible consequence, not a freeze frame. Describe one camera movement at most per shot.
 Write only title and summary in simplified Chinese. All visual instructions in concise English.
 Fields: title, setting (static location, style, light and colors only), motif (describe only object appearance, material and relative size, never a fixed position), start_frame (composition immediately BEFORE the first action), segments (an array in order).
 Each segment must have summary (one sentence in Chinese), action (one continuous clear action with cause and effect, 25–50 English words), camera (a shot size and one natural movement), end_frame (exact visible positions of subject and object needed for the next shot), sound (synced sound effects).
@@ -71,9 +72,9 @@ def _arc(count):
     if count == 2:
         return ["Setup and discovery, still unresolved.", "Take action, resolve and show the consequence."]
     return (["Reveal the setting and goal. Discovery only, no solution yet."]
-            + ["A distinct new attempt or obstacle. The goal is still out of reach." for _ in range(count-3)]
-            + ["Climax: execute the decisive physical action here for the first time.",
-               "Payoff: reveal the transformed situation and a warm final reaction. No reset."])
+            + ["A distinct new attempt or obstacle. The goal is still out of reach. End immediately BEFORE the next change." for _ in range(count-3)]
+            + ["Climax: show the requested cause and its first visible effect. Keep the original actor and trigger.",
+               "Payoff: show a visible consequence and a new physical reaction. Do not repeat the climax or reset."])
 
 
 def _is_default_subject(row):
@@ -99,11 +100,19 @@ def _draft(theme, entries, count, seconds, ratio, instance_uuid):
     rows = cast.definitions(entries, theme)
     system = _DIRECTOR
     if any(_is_default_subject(row) for row in rows):
-        system += "\n" + config.CONTENT_REDLINE + "\n" + config.CHARACTER_NAME + " " + config.ACTION_GUIDE
+        system += ("\n安全约束（不要把安全示例写进故事）：" + config.CONTENT_REDLINE
+                   + "\n" + config.CHARACTER_NAME + " 的动作边界（只有剧情需要才做）：" + config.ACTION_GUIDE)
+    if count > 1:
+        system += ("\n连续镜头必须保持事件顺序。先在心中分清起始状态、触发动作和结果。"
+                   "setting 和 motif 只写不变的环境与材质，不写会变化的亮灭、开合、姿态或位置。"
+                   "在 start_frame 明确故事起点。触发前的每个 end_frame 都必须保持原状态，"
+                   "不能提前出现结果。summary、action 与 end_frame 必须相符。"
+                   "严格按主题指定的因果关系拍摄。若主角只是观察者，保持距离，不能主动碰触道具或改变事件的原因。")
     user = json.dumps({
         "story_idea": theme,
         "cast_and_location": rows,
         "timeline": {str(i): task for i, task in enumerate(_arc(count), 1)},
+        "continuity": "Keep the cause, actor and order in story_idea. Never invent contact, pushing or impacts. No added effects.",
         "delivery": f"{count} clips, {seconds}s each, {ratio}. Chinese titles and summaries. All other fields in English.",
     }, ensure_ascii=False)
     raw = writer.complete(system, user, instance_uuid=instance_uuid, schema=_schema(count))
@@ -136,7 +145,10 @@ retention_analysis:
 
 detailed_description:
 {context}
-[Shot 1] {beat['camera']} Opening composition: {start} {beat['action']} Final composition: {end}
+[Shot 1] {beat['camera']}
+Opening composition: {start}
+Action: {beat['action']}
+Final composition: {end}
 
 overall_soundscape:
 {beat['sound']}

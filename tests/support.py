@@ -54,7 +54,7 @@ class Isolated(unittest.TestCase):
         self.swap(s, "watchdog", s.Watchdog())
         self.swap(s, "_active_instance_uuid", None)
         self.swap(s, "_owned", False)
-        self.swap(s, "_closing", False)
+        self.swap(s, "_closing", None)
         self.swap(s, "_pending", False)
         self.swap(cloud, "TOKEN", "")
         self.swap(cloud, "INSTANCE_UUID", "")

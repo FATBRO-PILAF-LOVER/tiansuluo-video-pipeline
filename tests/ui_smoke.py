@@ -1,0 +1,264 @@
+"""Optional browser check. No real model, credentials, profile, power or video submissions.
+
+Run from the repository root with python -m tests.ui_smoke. Windows Edge by default.
+Use --browser /path/to/chromium for other installations.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from tests.support import Isolated, character_lib, config, media, s, sample
+import writer
+import setup_writer
+
+
+# An iframe makes the CSS viewport independent of a desktop browser's minimum window size.
+PAGE = """<!doctype html><meta charset=utf-8>
+<body style="margin:0"><iframe title="Studio test" width="WIDTH" height="840" style="border:0" src="/"></iframe>
+<script>
+const frame=document.querySelector('iframe');
+let step=0;
+const tick=setInterval(()=>{
+ const doc=frame.contentDocument;
+ const get=id=>doc.getElementById(id);
+ const btn=text=>Array.from(doc.querySelectorAll('button')).find(b=>b.textContent.trim()===text&&!b.disabled);
+ const report=msg=>{clearInterval(tick);fetch('/test-result',{method:'POST',body:msg});};
+ if(!get('writerSettings')?.onclick)return;
+ if(step===0){
+   if(doc.documentElement.scrollWidth>doc.documentElement.clientWidth+1)return report('page overflow');
+   step++;get('writerSettings').click();
+ }else if(step===1&&get('writerCard')?.querySelector('h3')){
+   const m=get('modal'),w=doc.documentElement.clientWidth;
+   if(m.scrollWidth>m.clientWidth+1||m.getBoundingClientRect().right>w+1)return report('dialog overflow');
+   if(DISPLAY)return report('ok');
+   get('close').click();step++;
+ }else if(step===2&&btn('连续故事')){
+   btn('连续故事').click();
+   const input=get('idea');input.value='一只小船过桥';
+   input.dispatchEvent(new Event('input',{bubbles:true}));
+   step++;btn('选择角色').click();
+ }else if(step===3&&btn('使用')){step++;btn('使用').click();}
+ else if(step===4&&btn('查看实际描述')){step++;btn('查看实际描述').click();}
+ else if(step===5&&get('toast').textContent.includes('HTTP 502')){
+   if(get('idea').value!=='一只小船过桥')return report('lost input');
+   step++;btn('查看实际描述').click();
+ }else if(step===6&&get('modal').open&&doc.querySelector('dialog pre')){
+   const text=doc.querySelector('dialog pre').textContent;
+   if(!['阿圆','白色围巾','小船过桥'].every(s=>text.includes(s)))return report('lost prompt');
+   if(get('modal').scrollWidth>get('modal').clientWidth+1)return report('preview overflow');
+   report('ok');
+ }
+},100);
+</script>"""
+
+
+PLAYER = """<!doctype html><meta charset=utf-8>
+<body style="margin:0"><iframe title="Playback" width="WIDTH" height="900" style="border:0" src="/"></iframe>
+<script>
+const frame=document.querySelector('iframe');
+let step=0;
+const tick=setInterval(()=>{
+ const doc=frame.contentDocument;
+ const get=id=>doc.getElementById(id);
+ const btn=text=>Array.from(doc.querySelectorAll('button')).find(b=>b.textContent.trim()===text&&!b.disabled);
+ const report=msg=>{clearInterval(tick);fetch('/test-result',{method:'POST',body:msg});};
+ const v=doc.querySelector('video'),last=doc.querySelector('.chapter-link:last-child');
+ // Virtual time otherwise outruns the browser's asynchronous media decoder.
+ fetch('/test-wait?step='+step+'&state='+v?.readyState+'&time='+v?.currentTime+
+       '&seeking='+v?.seeking+'&current='+last?.getAttribute('aria-current'));
+ if(step===0&&get('history')?.onclick){step++;get('history').click();}
+ else if(step===1&&btn('打开')){step++;btn('打开').click();}
+ else if(step===2&&last&&!last.disabled){step++;last.click();}
+ else if(step===3&&v&&!v.seeking&&last?.getAttribute('aria-current')==='true'){
+   if(Math.abs(v.currentTime-OFFSET)>.02)return report('wrong chapter');
+   if(!doc.querySelector('.chapter-caption').textContent.startsWith('第 COUNT 段'))return report('wrong caption');
+   if(doc.documentElement.scrollWidth>doc.documentElement.clientWidth+1)return report('playback overflow');
+   step++;btn('原片 1').click();
+ }else if(step===4&&v?.readyState&&v.src.includes('?index=0')&&!last){
+   step++;btn('成片').click();
+ }else if(step===5&&v?.readyState&&last&&!v.src.includes('?index=')){
+   step++;last.click();
+ }else if(step===6&&v&&!v.seeking&&Math.abs(v.currentTime-OFFSET)<.02){
+   get('screen').scrollIntoView({block:'start'});report('ok');
+ }else if(v?.error)report('playback error '+v.error.code);
+},100);
+</script>"""
+
+
+def run(case, browser, width, snapshot=None, playback=None):
+    calls, results, unexpected, visits = [], [], [], []
+    finished = threading.Event()
+    if playback:
+        job = s._jobs[playback]
+        last = media.chapter_starts(job["clips"], job["media"])[-1]
+        html = (PLAYER.replace("WIDTH", str(width)).replace("COUNT", str(job["total"]))
+                .replace("OFFSET", str(last)))
+    else:
+        html = PAGE.replace("WIDTH", str(width)).replace("DISPLAY", "true" if snapshot else "false")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, payload, kind="text/plain", code=200):
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if playback and path == "/test-wait":
+                visits.append(self.path)
+                time.sleep(.075)
+                return self.reply(b"ok")
+            visits.append(path)
+            if path == "/test":
+                return self.reply(html.encode(), "text/html;charset=utf-8")
+            if playback and path in ("/api/jobs", "/api/generate/"+playback, "/api/video/"+playback):
+                headers = {"Range": self.headers["Range"]} if self.headers.get("Range") else {}
+                r = case.api.get(self.path, headers=headers)
+                self.send_response(r.status_code)
+                for key in ("content-type", "content-length", "accept-ranges", "content-range"):
+                    if key in r.headers:
+                        self.send_header(key, r.headers[key])
+                self.end_headers()
+                try:
+                    self.wfile.write(r.content)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass  # Switching clips cancels the old video request.
+                return
+            if path in ("/", "/api/capabilities", "/api/characters", "/api/writer/setup",
+                        "/api/instance/status") or path.startswith("/static/"):
+                r = case.api.get(path)
+                return self.reply(r.content, r.headers["content-type"], r.status_code)
+            self.send_error(404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 16384:
+                return self.send_error(413)
+            data = self.rfile.read(length)
+            if self.path == "/test-result":
+                results.append(data.decode())
+                finished.set()
+                return self.reply(b"ok")
+            if self.path == "/api/heartbeat":
+                return self.reply(b'{}', 'application/json')
+            if self.path != "/api/prompt/preview":
+                unexpected.append(self.path)
+                return self.send_error(403)
+            calls.append(json.loads(data))
+            if len(calls) == 1:
+                return self.send_error(502, "Simulated outage")
+            r = case.api.post(self.path, json=calls[-1])
+            self.reply(r.content, "application/json", r.status_code)
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile, \
+            ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+        threading.Thread(target=http.serve_forever, daemon=True).start()
+        try:
+            # Some Edge launchers detach immediately. A new profile is safe to try
+            # only if the application never got a request. Never retry UI failures.
+            for attempt in range(2):
+                png = Path(profile)/f"page-{attempt}.png"
+                cmd = [str(browser), "--headless", "--disable-features=msEdgeFirstRunExperience,msEdgeStartupBoost",
+                       "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+                       "--disable-extensions", "--disable-sync", "--disable-component-update", "--disable-gpu",
+                       "--no-proxy-server", "--user-data-dir="+str(Path(profile)/f"profile-{attempt}"),
+                       f"--window-size={max(width+20,590)},940", "--virtual-time-budget=9000",
+                       "--screenshot="+str(png), f"http://127.0.0.1:{http.server_port}/test"]
+                p = subprocess.run(cmd, capture_output=True, check=True, timeout=40,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                if finished.wait(8) or visits or calls or unexpected or png.exists():
+                    break
+                if not attempt:
+                    print("Browser exited before navigation, retrying once with an empty profile")
+            if not results:
+                print("Browser:", p.returncode, p.stderr.decode(errors="replace")[:500])
+            if results or png.is_file():
+                # Wait for a new complete screenshot before recycling the profile.
+                for _ in range(60):
+                    try:
+                        data = png.read_bytes()
+                        if data.endswith(b"IEND\xaeB`\x82"):
+                            if snapshot:
+                                snapshot.write_bytes(data)
+                            break
+                    except (FileNotFoundError, PermissionError):
+                        pass
+                    time.sleep(.1)
+                else:
+                    case.fail("Browser did not produce a complete PNG")
+        finally:
+            http.shutdown()
+    if not results:
+        print("Requests:", visits[-8:])
+    case.assertEqual(results, ["ok"], f"viewport {width}px, {len(calls)} preview(s), {unexpected}")
+    case.assertFalse(unexpected)
+    case.assertEqual(list(s._jobs), [playback] if playback else [])
+    if not snapshot and not playback:
+        case.assertEqual(len(calls), 2)
+        case.assertEqual(calls[0], calls[1])
+    else:
+        case.assertFalse(calls)
+    print("PASS", width, "px", "playback" if playback else "setup" if snapshot else "setup, cast and 502 recovery")
+
+
+def playback_fixture():
+    """Two tiny local clips. Never submit work to the server."""
+    jid = "a"*32
+    paths = [str(Path(config.OUTPUTS_DIR)/(name+".mp4")) for name in ("blue", "red")]
+    for path, color in zip(paths, ("blue", "red")):
+        sample(Path(path), color)
+    clips = [media.inspect_clip(path) for path in paths]
+    merged = str(Path(config.FINAL_DIR)/"story.mp4")
+    media.concat_shots(paths, merged, clips=clips)
+    s._jobs[jid] = dict(mode="story", status="done", total=2, started_at=1, request={"outline":"演示"},
+                        clips=clips, themes=["蓝色", "红色"], segment_paths=paths,
+                        subs=[{"output_path":p} for p in paths], output_path=merged,
+                        media=media.inspect_clip(merged), message="成片已保存")
+    return jid
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--browser", type=Path, default=Path(os.getenv("ProgramFiles(x86)", "")) /
+                        "Microsoft/Edge/Application/msedge.exe")
+    parser.add_argument("--preview-dir", type=Path, help="Save additional writer setup screenshots")
+    parser.add_argument("--playback", action="store_true", help="Also exercise H.264 chapter seeking and raw clip switching")
+    args = parser.parse_args()
+    if not args.browser.is_file():
+        parser.error("Specify an installed Chromium browser with --browser.")
+    case = Isolated()
+    try:
+        case.setUp()
+        case.swap(config, "COMFYUI_BASE_URL", "")
+        case.swap(config, "LLM_BASE_URL", "")
+        case.swap(writer, "DEST", case.root / "writer")
+        case.swap(setup_writer, "DEST", case.root / "writer")
+        os.environ["TSSL_WRITER"] = "auto"
+        character_lib.create_character("阿圆", "绿色纸球，白色围巾")
+        for width in (390, 1280):
+            if args.preview_dir:
+                args.preview_dir.mkdir(exist_ok=True, parents=True)
+                run(case, args.browser, width, args.preview_dir.resolve()/f"setup-{width}.png")
+            run(case, args.browser, width)
+        if args.playback:
+            jid = playback_fixture()
+            for width in (390, 1280):
+                run(case, args.browser, width, playback=jid)
+    finally:
+        case.doCleanups()
+
+
+if __name__ == "__main__":
+    main()

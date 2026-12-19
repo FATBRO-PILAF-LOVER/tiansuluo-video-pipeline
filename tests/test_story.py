@@ -3,6 +3,16 @@ from tests.support import *
 
 
 class RolesAndStories(Isolated):
+    def test_chapter_offsets_follow_output_frames(self):
+        clips = [{"fps":24, "frames":n} for n in [124, 119, 119, 119]]
+        result = {"fps":24, "frames":481}
+        self.assertEqual(media.chapter_starts(clips,result), [0,124/24,243/24,362/24])
+        # Per-clip rounding must match concat_shots, even across different frame rates.
+        mixed = [{"fps":30, "frames":31}, {"fps":0, "seconds":1.4}, {"fps":25,"frames":25}]
+        self.assertEqual(media.chapter_starts(mixed,dict(result,frames=83)),[0,25/24,59/24])
+        for unknown in (None, [], clips[:1], [{},{}], mixed):
+            self.assertEqual(media.chapter_starts(unknown,result),[])
+
     def test_image_numbers_and_text_only_actor(self):
         actor=self.actor()
         character_lib.create_character("小蓝","一朵蓝色小花")
@@ -104,6 +114,7 @@ class EndToEnd(Isolated):
         self.assertEqual(response.status_code,200,response.text[:160])
         job=self.wait_job(self.key,"done")
         self.assertEqual(job["media"]["frames"],12)
+        self.assertEqual(job["chapter_starts"],[])
         self.assertEqual(job["media"]["width"]*16,job["media"]["height"]*9)
         text=video.media_inputs(self.fake.posts[0]["prompt"])["prompt"]
         self.assertIn("白色围巾",text)
@@ -133,6 +144,7 @@ class EndToEnd(Isolated):
         self.assertEqual(len(self.fake.writes),1)
         self.assertEqual(len(self.fake.uploads),3)
         self.assertEqual(job["media"]["frames"],36)
+        self.assertEqual(job["chapter_starts"],[0,.5,1])
         self.assertTrue(job["media"]["audio"])
         self.assertAlmostEqual(job["media"]["seconds"],1.5,delta=.03)
         self.assertEqual(len(set(job["prompt_ids"])),3)
@@ -153,6 +165,7 @@ class EndToEnd(Isolated):
         self.assertEqual(response.status_code,200,response.text[:210])
         revised=self.wait_job("a"*32,"done")
         self.assertEqual(revised["segment_paths"][:2],job["segment_paths"][:2])
+        self.assertEqual(revised["chapter_starts"],[0,.5,1])
         self.assertEqual(len(self.fake.posts),4)
         self.assertEqual(len(revised["prompt_ids"]),1)
         self.assertNotEqual(Path(job["output_path"]),Path(revised["output_path"]))
@@ -207,3 +220,11 @@ class EndToEnd(Isolated):
         job=self.wait_job(self.key,"done")
         self.assertEqual(job["prompt_ids"],["pid-1"])
         self.assertEqual(len(self.fake.posts),1)
+
+    def test_lost_receipt_recovers_once_from_history_without_operator(self):
+        self.fake.unknown = True
+        self.api.post("/api/generate", json=self.raw)
+        job = self.wait_job(self.key, "done")
+        self.assertEqual(job["recovered"], [1])
+        self.assertEqual(job["prompt_ids"], ["pid-1"])
+        self.assertEqual(len(self.fake.posts), 1)

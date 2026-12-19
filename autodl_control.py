@@ -51,6 +51,19 @@ class NoStock(RuntimeError):
     pass
 
 
+def _probe_reason(exc):
+    """Keep endpoint URLs, response bodies and credentials out of progress messages."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, requests.Timeout):
+        return "连接超时"
+    if isinstance(exc, requests.ConnectionError):
+        return "暂时无法连接"
+    if isinstance(exc, ValueError):
+        return "尚未返回 ComfyUI 数据"
+    return "服务地址或状态暂不可用"
+
+
 class AutoDLClient:
     def __init__(self, token=None):
         self.token = token or TOKEN
@@ -137,22 +150,30 @@ class AutoDLClient:
             raise ValueError("6006 未返回 ComfyUI 系统信息")
         return url
 
-    def wait_ready(self, instance_uuid, timeout=600, interval=8):
-        deadline = time.monotonic() + timeout
-        reason = "待启动"
+    def wait_ready(self, instance_uuid, timeout=600, interval=8, *, on_wait=None):
+        """Wait for both the host and the application. Never resend a power request here."""
+        started = time.monotonic()
+        deadline = started + timeout
+        reason = "等待开机"
         while time.monotonic() < deadline:
+            state = None
             try:
-                reason = self.get_status(instance_uuid)
-                if reason == START_FAILED:
-                    raise StartupFailed("AutoDL 报告开机失败并已停止，未提交视频。请核对后用原分镜重试。")
-                if reason == "running":
+                state = self.get_status(instance_uuid)
+                if state == START_FAILED:
+                    raise StartupFailed("平台已确认开机失败并停止，尚未提交视频。可用原分镜重连其他可用实例。")
+                if state == "running":
                     return self.probe(instance_uuid)
+                reason = ("平台正在分配算力" if state in ("starting", "booting") else
+                          "等待平台确认开机" if state in STOPPED else "正在核对主机状态")
             except StartupFailed:
                 raise
             except (requests.RequestException, RuntimeError, ValueError) as exc:
-                reason = type(exc).__name__
+                phase = "主机已运行，等待 ComfyUI" if state == "running" else "正在核对平台状态"
+                reason = f"{phase}（{_probe_reason(exc)}）"
+            if on_wait:
+                on_wait(f"实例 …{instance_uuid[-6:]} · {reason} · 已等 {int(time.monotonic()-started)} 秒")
             time.sleep(min(interval, max(0, deadline - time.monotonic())))
-        raise TimeoutError(f"实例 {instance_uuid} 服务未就绪（{reason}），未换卡，请核对计费状态")
+        raise TimeoutError(f"实例 …{instance_uuid[-6:]} 服务未就绪。{reason}。未换卡，请核对计费状态。")
 
     def resolve_instance_uuid(self):
         pool = self._get_pool()
@@ -231,7 +252,7 @@ class AutoDLClient:
             p["priority"] = i
         return pool
 
-    def pick_available_instance(self, timeout=600, *, allow_start=True, on_start=None):
+    def pick_available_instance(self, timeout=600, *, allow_start=True, on_start=None, on_wait=None):
         """先找已可用的服务。启动结果不明或等待超时时停止，避免重复计费。"""
         pool = self.get_pool()
         states = []
@@ -254,7 +275,7 @@ class AutoDLClient:
                     continue
         for p, state in states:
             if state in ("running", "starting", "booting"):
-                return result(p, self.wait_ready(p["uuid"], timeout))
+                return result(p, self.wait_ready(p["uuid"], timeout, on_wait=on_wait))
         if not allow_start:
             raise RuntimeError("没有已运行的编剧实例，请先开机或直接用原文生成")
         if any(st not in INACTIVE for _, st in states):
@@ -275,10 +296,10 @@ class AutoDLClient:
             except Exception as exc:
                 if on_start:
                     on_start(uid, False)
-                raise RuntimeError(f"{uid} 开机未确认，未换卡，请核对控制台。{type(exc).__name__}") from exc
+                raise RuntimeError(f"实例 …{uid[-6:]} 开机未确认，未换卡，请核对控制台。{type(exc).__name__}") from exc
             if on_start:
                 on_start(uid, True)
-            return result(p, self.wait_ready(uid, timeout), True)
+            return result(p, self.wait_ready(uid, timeout, on_wait=on_wait), True)
         if any(st == START_FAILED for _, st in states):
             raise StartupFailed("有实例上次开机失败，其余实例缺货或超过限价，请检查控制台。")
         if excluded:

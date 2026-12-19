@@ -21,6 +21,7 @@ import uuid
 import requests
 
 import config
+from local_files import publish
 import workflow_profiles as profiles
 
 
@@ -55,11 +56,25 @@ class ComfyUIClient:
         return c.get_comfyui_url(uuid_)
 
     # ---------- 底层请求 ----------
+    def _read(self, route, *, timeout, params=None):
+        """Retry only idempotent reads on a brief outage, never POST /prompt."""
+        for delay in (1, 3, None):
+            try:
+                response = self.session.get(self.base_url + route, params=params, timeout=timeout,
+                                            allow_redirects=False)
+            except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
+                if delay is None:
+                    raise
+            else:
+                if response.status_code not in (408, 429, 500, 502, 503, 504) or delay is None:
+                    return response
+            time.sleep(delay)
+
     def resolve_aspect(self, ratio):
         if profiles.selected() != "h3":
             return ratio
         node = "ZealmanH3PickReferenceMedia"
-        r = self.session.get(f"{self.base_url}/object_info/{node}", timeout=20)
+        r = self._read(f"/object_info/{node}", timeout=20)
         r.raise_for_status()
         fields = r.json()[node]["input"]
         for group in ("required", "optional"):
@@ -107,18 +122,18 @@ class ComfyUIClient:
             return (isinstance(row, list) and len(row) >= 4 and isinstance(row[3], dict)
                     and row[3].get("client_id") == client_id)
         found = set()
-        r = self.session.get(f"{self.base_url}/queue", timeout=15)
+        r = self._read("/queue", timeout=15)
         r.raise_for_status()
         queue = r.json()
         for key in ("queue_running", "queue_pending"):
             found.update(row[1] for row in queue.get(key, []) if matches(row))
         if not found:
-            r = self.session.get(f"{self.base_url}/history", params={"max_items": 32}, timeout=30)
+            r = self._read("/history", params={"max_items": 32}, timeout=30)
             r.raise_for_status()
             for pid, row in r.json().items():
                 if matches(row.get("prompt")):
                     found.add(pid)
-        if len(found) != 1:
+        if len(found) != 1 or not all(isinstance(pid, str) and re.fullmatch(r"[\w-]+", pid) for pid in found):
             raise SubmissionUnknown("没有找到唯一匹配的远端记录，未重新提交，请稍后重新核对")
         return found.pop()
 
@@ -129,16 +144,15 @@ class ComfyUIClient:
         return r.json().get(prompt_id, {})
 
     def _download(self, filename, subfolder, output_type, save_path) -> str:
-        url = f"{self.base_url}/view"
         params = {"filename": filename, "subfolder": subfolder, "type": output_type}
-        r = self.session.get(url, params=params, timeout=300)
+        r = self._read("/view", params=params, timeout=(10, 90))
         r.raise_for_status()
         if not r.content or "text/" in r.headers.get("Content-Type", "") or b"ftyp" not in r.content[:64]:
             raise ValueError("下载结果不是有效的 MP4 文件头，请重新取回")
         tmp = str(save_path) + ".part"
         with open(tmp, "wb") as f:
             f.write(r.content)
-        os.replace(tmp, save_path)
+        publish(tmp, save_path)
         return save_path
 
     def generate_one(self, workflow, save_path, poll_interval=None, timeout=None):
@@ -428,7 +442,7 @@ def supports_motion(client):
         return False
     for suffix, inputs in _MOTION_INPUTS.items():
         name = _MOTION + suffix
-        response = client.session.get(f"{client.base_url}/object_info/{name}", timeout=15)
+        response = client._read(f"/object_info/{name}", timeout=15)
         if response.status_code == 404:
             return False
         response.raise_for_status()

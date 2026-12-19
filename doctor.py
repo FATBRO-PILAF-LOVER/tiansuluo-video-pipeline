@@ -58,7 +58,7 @@ def check(online=False):
     if writer["configured"] and not (writer["provider"] == "autodl" and caps["video"] == "direct"):
         print(f"[配置] {writer['label']} / {writer['model']}（未发起编剧）")
     else:
-        print("[可选] 未配置编剧，可先用原文生成。Windows 本地编剧可运行 python setup_writer.py")
+        print("[可选] 未配置编剧，可先用原文生成。Windows x64 可在工作台的「编剧设置」安装本机编剧。")
     if caps["video"] == "unconfigured":
         print("[待配置] 前端与角色库可用。生成需配置 TSSL_COMFYUI_URL 或 TSSL_AUTODL_TOKEN")
         if online:

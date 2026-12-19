@@ -63,6 +63,23 @@ class InstancePool(Isolated):
         recorder.assert_called_once_with("main",True)
         self.client.power_on.assert_called_once_with("main",wait_ready=False)
 
+    def test_app_is_not_ready_when_host_first_runs(self):
+        c = self.client
+        c.get_status.side_effect = ["starting", "running", "running", "running"]
+        error = requests.HTTPError("private-url", response=MagicMock(status_code=502))
+        c.probe = MagicMock(side_effect=[error, ValueError("html"), "http://ready.invalid"])
+        messages = []
+        url = cloud.AutoDLClient.wait_ready(c, "private-target-abc123", timeout=2,
+                                            interval=0, on_wait=messages.append)
+        self.assertEqual(url, "http://ready.invalid")
+        self.assertEqual(len(messages), 3)
+        self.assertIn("分配算力", messages[0])
+        self.assertIn("HTTP 502", messages[1])
+        self.assertIn("ComfyUI", messages[2])
+        self.assertNotIn("private", str(messages))
+        c.power_on.assert_not_called()
+        self.assertEqual({x.args for x in c.probe.call_args_list}, {("private-target-abc123",)})
+
     def test_start_error_is_terminal_and_fresh_attempt_skips_it(self):
         self.client.get_status.return_value=cloud.START_FAILED
         with self.assertRaises(cloud.StartupFailed):
@@ -117,6 +134,36 @@ class Guard(Isolated):
         self.w.shutdown(automatic=True)
         self.assertEqual(self.api.post("/api/instance/power_off?instance_uuid=ours").status_code,409)
         self.cloud.power_off.assert_not_called()
+
+    def test_lost_shutdown_reply_never_reposts_or_reclaims_host(self):
+        self.swap(config, "COMFYUI_BASE_URL", "")
+        self.swap(cloud, "TOKEN", "offline")
+        self.cloud.get_pool.return_value = [{"uuid":"ours"}]
+        self.cloud.power_off.side_effect = requests.Timeout()
+        self.assertEqual(self.api.post("/api/instance/power_off?instance_uuid=ours").status_code,502)
+        status = self.api.get("/api/instance/status").json()
+        self.assertEqual(status["status"],"shutdown_unconfirmed")
+        self.assertFalse(status["owned"])
+        self.expire()
+        self.w.shutdown(automatic=True)
+        with self.assertRaises(RuntimeError):
+            s._select()
+        self.cloud.get_status.return_value = "shutdown"
+        self.assertFalse(self.api.get("/api/instance/status").json()["owned"])
+        self.cloud.get_status.return_value = "running"
+        self.w.shutdown(automatic=True)
+        self.cloud.power_off.assert_called_once_with("ours")
+
+    def test_lost_shutdown_reply_verified_by_read_only_followup(self):
+        self.cloud.get_status.side_effect = ["running", requests.Timeout(), "shutdown"]
+        self.cloud.power_off.side_effect = requests.Timeout()
+        jid = "b"*32
+        job = s._jobs[jid] = dict(instance_uuid="ours", status="done")
+        with patch.object(s.time,"sleep"):
+            s._shutdown_after(jid,job)
+        self.assertEqual(job["power_message"],"已确认关机")
+        self.cloud.power_off.assert_called_once_with("ours")
+        self.assertEqual(self.cloud.get_status.call_count,3)
 
     def test_price_check_is_explicit_and_read_only(self):
         self.assertEqual(self.api.get("/api/instance/prices").status_code,400)

@@ -4,10 +4,14 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import platform
+import tempfile
 import time
 import zipfile
 
 import requests
+
+from local_files import publish
 
 ROOT = Path(__file__).resolve().parent
 DEST = ROOT / ".local" / "writer"
@@ -29,29 +33,38 @@ def sha256(path):
     return dig.hexdigest()
 
 
-def download(urls, path, digest, expected):
+def download(urls, path, digest, expected, *, progress=None):
+    def report(phase, n):
+        if progress:
+            progress(path.name, phase, n, expected)
+
     path.parent.mkdir(exist_ok=True, parents=True)
     if path.exists():
+        report("checking", expected)
         if sha256(path) == digest:
             print(path.name, "already verified", flush=True)
             return path
-        raise ValueError(f"Existing file failed checksum. Please inspect {path}.")
+        raise ValueError(f"已有文件 {path.name} 校验失败，已保留原文件。请检查 .local/writer。")
     tmp = path.with_suffix(path.suffix + ".part")
     for i in range(len(urls) * 4):
         offset = tmp.stat().st_size if tmp.exists() else 0
         if offset == expected:
             break
+        if offset > expected:
+            raise ValueError(f"{tmp.name} 大小异常，请检查 .local/writer。")
         url = urls[i % len(urls)]
+        report("downloading" if not i else "retrying", offset)
         print(f"{path.name} {offset/2**20:.1f} MiB, source {url.split('/')[2]}", flush=True)
         try:
             headers = {"Range": f"bytes={offset}-"} if offset else {}
             with requests.get(url, headers=headers, stream=True, timeout=(12, 55)) as r:
                 r.raise_for_status()
                 if r.status_code == 206:
-                    if not r.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
+                    span = r.headers.get("Content-Range", "")
+                    if not span.startswith(f"bytes {offset}-") or not span.endswith(f"/{expected}"):
                         raise ValueError("Unexpected Content-Range")
                 else:
-                    if int(r.headers.get("Content-Length", expected)) != expected:
+                    if r.status_code != 200 or int(r.headers.get("Content-Length", expected)) != expected:
                         raise ValueError("Download length differs from release")
                     offset = 0
                 last = time.monotonic()
@@ -60,6 +73,7 @@ def download(urls, path, digest, expected):
                         if f.tell()+len(chunk) > expected:
                             raise ValueError("Unexpected length")
                         f.write(chunk)
+                        report("downloading", f.tell())
                         if time.monotonic()-last > 15:
                             print(f"{path.name} {f.tell()/expected:.1%}", flush=True)
                             last = time.monotonic()
@@ -69,16 +83,21 @@ def download(urls, path, digest, expected):
             print(type(exc).__name__, "retrying", flush=True)
             time.sleep(2)
     if not tmp.exists() or tmp.stat().st_size != expected:
-        raise RuntimeError("Download interrupted. Run setup again to resume.")
+        raise RuntimeError("下载中断，已保留下载进度。请检查网络后继续。")
+    report("checking", expected)
     if sha256(tmp) != digest:
-        raise ValueError(f"SHA-256 mismatch, never execute this file: {tmp}")
-    tmp.replace(path)
+        bad = tmp.with_name(tmp.name + f".invalid-{time.time_ns()}")
+        publish(tmp, bad)
+        raise ValueError("SHA-256 校验失败。已隔离异常文件，未启用，请重新下载。")
+    report("verified", expected)
+    publish(tmp, path)
     print("SHA-256 verified", path.name, flush=True)
     return path
 
 
-def install_model():
-    return download(MODEL_URLS, DEST / MODEL, MODEL_SHA, MODEL_SIZE)
+def install_model(*, progress=None):
+    return download(MODEL_URLS, DEST / MODEL, MODEL_SHA, MODEL_SIZE, progress=progress)
+
 
 BUILD = "b13418"
 PACKAGES = {
@@ -87,24 +106,38 @@ PACKAGES = {
 }
 
 
-def install_binary(flavor):
-    import platform
-    if os.name != "nt" or platform.machine().lower() not in ("amd64", "x86_64"):
+def supported():
+    return os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64")
+
+
+def archive_name(flavor):
+    return f"llama-{BUILD}-bin-win-{flavor}-x64.zip"
+
+
+def install_binary(flavor, *, progress=None):
+    if not supported():
         raise RuntimeError("Use an existing llama-server via TSSL_WRITER_BIN, or an OpenAI-compatible endpoint.")
-    name = f"llama-{BUILD}-bin-win-{flavor}-x64.zip"
+    name = archive_name(flavor)
     url = "https://github.com/ggml-org/llama.cpp/releases/download/" + BUILD + "/" + name
-    package = download([url], DEST/name, *PACKAGES[flavor])
+    package = download([url], DEST/name, *PACKAGES[flavor], progress=progress)
     folder = DEST / f"{BUILD}-{flavor}"
-    folder.mkdir(exist_ok=True)
-    with zipfile.ZipFile(package) as archive:
+    if progress:
+        progress(name, "extracting", PACKAGES[flavor][1], PACKAGES[flavor][1])
+    with zipfile.ZipFile(package) as archive, tempfile.TemporaryDirectory(dir=DEST) as temp:
+        staged = Path(temp)
         for member in archive.infolist():
             file = Path(member.filename)
             if file.suffix.lower() != ".dll" and file.name not in ("llama-server.exe", "LICENSE"):
                 continue
-            with archive.open(member) as src, (folder / file.name).open("wb") as target:
+            with archive.open(member) as src, (staged / file.name).open("wb") as target:
                 shutil.copyfileobj(src, target)
-    if not (folder/"llama-server.exe").is_file():
-        raise ValueError("Missing llama-server.exe")
+        if not (staged/"llama-server.exe").is_file():
+            raise ValueError("安装包缺少 llama-server.exe")
+        folder.mkdir(exist_ok=True)
+        for file in sorted(staged.iterdir(), key=lambda f: f.name == "llama-server.exe"):
+            dest = folder / file.name
+            if not dest.exists() or sha256(file) != sha256(dest):
+                publish(file, dest)
     print("Installed", folder)
 
 

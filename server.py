@@ -30,7 +30,9 @@ from pydantic import BaseModel, Field
 
 import config
 import cast
+from local_files import save_json
 import writer
+from writer_install import WriterInstaller
 import workflow_profiles as profiles
 import hashlib
 import secrets
@@ -52,7 +54,7 @@ async def lifespan(app):
         watchdog.stop()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.3", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.4", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -79,21 +81,26 @@ async def same_origin(request, call_next):
 # 单进程运行。启动选择串行，关机与登记新任务互斥。
 _selection = threading.Lock()
 _writer = threading.Lock()
+_installer = WriterInstaller()
 _postproduction = threading.Lock()
 _jobs_lock = threading.RLock()
 _jobs = {}
 _active_instance_uuid = None
 _owned = False
 _pending = False
-_closing = False
+_closing: Literal["shutting_down", "shutdown_unconfirmed"] | None = None
+
+
+class ShutdownUnconfirmed(RuntimeError):
+    """The power-off may already have taken effect. Only a status read is safe."""
 
 
 def _remember_start(uid, confirmed):
     global _active_instance_uuid, _owned, _pending, _closing
-    _active_instance_uuid, _owned, _pending, _closing = uid, confirmed, not confirmed, False
+    _active_instance_uuid, _owned, _pending, _closing = uid, confirmed, not confirmed, None
 
 
-def _select(allow_start=True, on_target=None):
+def _select(allow_start=True, on_target=None, on_wait=None):
     global _active_instance_uuid, _owned, _pending, _closing
     if config.COMFYUI_BASE_URL:
         return {"uuid": "direct", "comfyui_url": config.COMFYUI_BASE_URL, "started_here": False}
@@ -107,17 +114,17 @@ def _select(allow_start=True, on_target=None):
                     raise RuntimeError("上次关机尚未确认，请稍后刷新")
                 if _pending and status != "running":
                     raise RuntimeError("上次开机结果待确认，请检查控制台")
-                url = client.wait_ready(uid, timeout=600)
+                url = client.wait_ready(uid, timeout=600, on_wait=on_wait)
                 _pending = False
                 return {"uuid": uid, "comfyui_url": url, "started_here": _owned}
             if _pending or _protected(uid):
                 raise RuntimeError("上次开机或任务未确认，暂停自动开机，请检查控制台")
-            _active_instance_uuid, _owned, _closing = None, False, False
+            _active_instance_uuid, _owned, _closing = None, False, None
         def remember(uid, confirmed):
             _remember_start(uid, confirmed)
             if on_target:
                 on_target(uid, confirmed)
-        result = client.pick_available_instance(allow_start=allow_start, on_start=remember)
+        result = client.pick_available_instance(allow_start=allow_start, on_start=remember, on_wait=on_wait)
         _active_instance_uuid = result["uuid"]
         _owned = result["started_here"]
         return result
@@ -204,20 +211,26 @@ class Watchdog:
             client = ac.AutoDLClient()
             state = client.get_status(uid)
             if state in ac.INACTIVE:
-                _active_instance_uuid, _owned, _pending, _closing = None, False, False, False
+                _active_instance_uuid, _owned, _pending, _closing = None, False, False, None
                 return {"status": "stopped", "instance_uuid": uid}
             if state != "running" or _closing:
                 raise ValueError("实例状态变化中，请稍后刷新并确认")
             if not m3.ComfyUIClient(client.get_comfyui_url(uid)).queue_idle():
                 raise ValueError("远端队列有任务或状态不明，暂不关机")
-            client.power_off(uid)
+            # A lost response must not cause a future watchdog tick to shut down
+            # a machine that somebody else has since started under the same UUID.
+            _closing = "shutting_down"
+            _owned = False
+            try:
+                client.power_off(uid)
+            except Exception as exc:
+                _closing = "shutdown_unconfirmed"
+                raise ShutdownUnconfirmed("关机回执中断，已停止自动操作。请在 AutoDL 核对计费状态。") from exc
             if acknowledge:
                 with _jobs_lock:
                     for jid, job in _jobs.items():
                         if job.get("instance_uuid") == uid and job["status"] in ("paused", "unknown"):
                             _save(jid, released=True)
-            _closing = True
-            _owned = False
             return {"status": "shutting_down", "instance_uuid": uid}
 
     def stop(self):
@@ -338,9 +351,9 @@ def instance_status():
     if uid and state in ac.INACTIVE:
         with watchdog._lock:
             if not watchdog._active_jobs and uid == _active_instance_uuid:
-                _owned = _closing = False
-    if _closing and state == "running":
-        state = "shutting_down"
+                _owned, _closing = False, None
+    if _closing and state not in ac.INACTIVE:
+        state = _closing
     return {"pool": pool, "status": state, "any_running": any(p["status"] == "running" for p in pool),
             "instance_uuid": uid, "owned": _owned, "pending": _pending,
             "busy": bool(watchdog._active_jobs), "protected": bool(uid and _protected(uid))}
@@ -397,6 +410,8 @@ def instance_power_off(instance_uuid: str, acknowledge: bool = False):
         return watchdog.shutdown(instance_uuid, acknowledge=acknowledge)
     except ValueError as e:
         raise HTTPException(409, str(e)) from e
+    except ShutdownUnconfirmed as e:
+        raise HTTPException(502, str(e)) from e
     except Exception as e:
         raise HTTPException(502, "未确认关机，请检查控制台和远端队列") from e
 
@@ -538,6 +553,8 @@ def get_upload(filename: str):
 
 # ============ LLM 优化接口（两段式第一步）============
 def _error(exc):
+    if isinstance(exc, PermissionError):
+        return "本地文件被占用或没有写入权限，请检查工作台数据目录，再核对原任务"
     if isinstance(exc, (RuntimeError, ValueError, TimeoutError, FileNotFoundError)):
         return str(exc)[:320]
     return f"连接或处理失败（{type(exc).__name__}），请检查目标实例及对应服务"
@@ -550,10 +567,35 @@ def capabilities():
             "max_seconds": config.TOTAL_DURATION_MAX,
             "workflow": m3.profile_name(), "max_images": m3.image_limit(),
             "profile": profiles.selected(), "motion": profiles.selected() == "h3",
+            "writer_setup": _installer.snapshot(),
             "frame": m3.frame_available(0), "max_hourly": ac.max_hourly() if ac.TOKEN and not config.COMFYUI_BASE_URL else None}
 
 
+@app.get("/api/writer/setup")
+def writer_setup_status():
+    return _installer.snapshot()
+
+
+class SetupRequest(BaseModel):
+    action: Literal["install", "pause"]
+
+
+@app.post("/api/writer/setup")
+def writer_setup(req: SetupRequest):
+    if req.action == "pause":
+        return _installer.stop()
+    with watchdog._lock, _draft_lock:
+        if watchdog._active_jobs or _drafting:
+            raise HTTPException(409, "工作台正在处理任务，请稍后再安装。")
+        try:
+            return _installer.start(_writer)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+
 def _write_script(req, story=False):
+    if _installer.busy():
+        raise HTTPException(409, "本机编剧正在安装，请等安装完成后再编剧。")
     text = (req.outline if story else req.theme).strip()
     if not text or (req.kinds and len(req.kinds) != req.ref_image_count):
         raise HTTPException(400, "请检查主题及参考图数量")
@@ -626,9 +668,7 @@ def _draft_file(draft_id):
 
 
 def _put_draft(path, record):
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf8")
-    temp.replace(path)
+    save_json(path, record)
 
 
 def _get_draft(path):
@@ -667,6 +707,8 @@ def start_draft(draft_id: str, req: DraftRequest):
             if record["digest"] != digest:
                 raise HTTPException(409, "编剧编号已用于另一份草稿")
             return record
+        if _installer.busy():
+            raise HTTPException(409, "本机编剧正在安装，请等安装完成后再编剧。")
         if len(_drafting) >= 3:
             raise HTTPException(429, "三份草稿都在编剧，请稍后再试")
         record = dict(draft_id=draft_id, digest=digest, status="writing", started_at=time.time())
@@ -746,10 +788,7 @@ def _save(job_id, **changes):
     with _jobs_lock:
         job = _jobs[job_id]
         job.update(changes)
-        path = _checkpoint(job_id)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf8")
-        tmp.replace(path)
+        save_json(_checkpoint(job_id), job)
 
 
 def _restore_jobs():
@@ -846,6 +885,8 @@ def _enqueue(req, story):
             if not config.COMFYUI_BASE_URL and not ac.TOKEN:
                 raise ValueError("请先设置 TSSL_COMFYUI_URL 或 AutoDL 凭据，再提交视频")
             will_write = req.auto_plan if story else not req.script.strip()
+            if will_write and _installer.busy():
+                raise ValueError("本机编剧正在安装，未启动算力。请等安装完成后再试。")
             if will_write and (not writer.status()["configured"] or
                                (config.COMFYUI_BASE_URL and writer.provider() == "autodl")):
                 raise ValueError("请配置本机编剧或独立编剧接口，单段可用原文直接生成")
@@ -962,18 +1003,27 @@ def _shutdown_after(job_id, job):
             return
         try:
             result = watchdog.shutdown(expected=uid)
+        except ShutdownUnconfirmed:
+            result = {"status": "unconfirmed"}
         except Exception as e:
             _save(job_id, power_message="保留实例，请检查队列与费用。" + _error(e))
             return
-    try:
-        for _ in range(15):
-            if result["status"] == "stopped" or ac.AutoDLClient().get_status(uid) in ac.INACTIVE:
-                _save(job_id, power_message="已确认关机")
-                return
-            time.sleep(4)
-    except Exception:
-        pass
-    _save(job_id, power_message="关机已申请，请核实最终状态")
+    deadline = time.monotonic() + 60
+    for attempt in range(15):
+        if attempt:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(4, max(0, deadline-time.monotonic())))
+        try:
+            stopped = result["status"] == "stopped" or ac.AutoDLClient().get_status(uid) in ac.INACTIVE
+        except (requests.RequestException, RuntimeError, ValueError):
+            continue
+        if stopped:
+            _save(job_id, power_message="已确认关机")
+            return
+    msg = ("关机回执中断，未重复发送。请立即在 AutoDL 核对状态与费用。"
+           if result["status"] == "unconfirmed" else "关机已申请，请核实最终状态")
+    _save(job_id, power_message=msg)
 
 
 def _make_plans(job_id, job, req, entries, uid=None):
@@ -1033,9 +1083,11 @@ def _pipeline(job_id, job):
         if uid:
             url = _resume_url(uid, job)
         else:
-            result = _select(on_target=lambda value, confirmed: _save(
-                job_id, startup_target=value, startup_confirmed=confirmed,
-                message="等待目标实例的视频服务就绪" if confirmed else "开机响应不确定，请核对控制台"))
+            result = _select(
+                on_target=lambda value, confirmed: _save(
+                    job_id, startup_target=value, startup_confirmed=confirmed,
+                    message="等待目标实例的视频服务就绪" if confirmed else "开机响应不确定，请核对控制台"),
+                on_wait=lambda message: _save(job_id, message=message))
             uid, url = result["uuid"], result["comfyui_url"]
             _save(job_id, instance_uuid=uid, direct_id=_url_hash(url) if uid == "direct" else None)
         if not job.get("plans"):
@@ -1096,7 +1148,13 @@ def _pipeline(job_id, job):
             marker = uuid.uuid4().hex
             _save(job_id, status="generating", submitting=True, client_id=marker,
                   current_prompt=script, message=f"正在提交第 {i+1}/{total} 段")
-            pid = client._post_prompt(workflow, client_id=marker)
+            try:
+                pid = client._post_prompt(workflow, client_id=marker)
+            except m3.SubmissionUnknown:
+                # The original request may already be running. Only read the queue/history.
+                _save(job_id, message=f"第 {i+1} 段回执中断，正按原编号核对，不会重发")
+                pid = client.find_submission(marker)
+                _save(job_id, recovered=job.get("recovered", []) + [i+1])
             _save(job_id, prompt_id=pid, prompt_ids=job["prompt_ids"] + [pid], submitting=False)
         _save(job_id, status="generating", message=f"GPU 生成与下载 · 第 {i+1}/{total} 段")
         client.resume_one(pid, path)
@@ -1164,6 +1222,8 @@ def generate_status(job_id: str):
             raise HTTPException(404, "任务不存在")
         return {**job["request"], **{k: v for k, v in job.items() if k != "request"},
                 "cast_id": cast.fingerprint(job["cast"]) if job.get("cast") else "",
+                "chapter_starts": (module4.chapter_starts(job.get("clips"), job.get("media"))
+                                   if job.get("mode") == "story" and job.get("status") == "done" else []),
                 "can_retry_start": _can_restart(job)}
 
 
