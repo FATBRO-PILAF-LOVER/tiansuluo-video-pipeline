@@ -6,6 +6,7 @@ const tick=setInterval(()=>{
   const doc=frame.contentDocument;
   const id=n=>doc.getElementById(n);
   const select=name=>doc.querySelector('select[aria-label="'+name+'"]');
+  const route=name=>doc.querySelector('[data-route="'+name+'"]');
   const set=(name,value)=>{
     const el=select(name);el.value=value;
     check(el.value===value,'unavailable '+name+' '+value);
@@ -22,15 +23,17 @@ const tick=setInterval(()=>{
       stage++;btn('只取回已提交段').click();return;
     }
     if(stage===4&&!id('modal').open){fits();report('ok');return;}
-    if(!select('视频服务'))return;
+    if(!route('classic'))return;
     if(stage===0){
-      check(select('视频服务').value==='classic','changed default');
-      set('视频服务','hosted');
+      check(route('classic').ariaPressed==='true','changed default');
+      route('hosted').click();
+      check(id('modal').open&&route('classic').ariaPressed==='true','unconfigured route took over');
+      check(id('modal').textContent.includes('TSSL_HOSTED_TOKEN'),'missing setup instructions');
+      stage=.5;btn('重新读取托管配置').click();
+    }else if(stage===.5&&!id('modal').open){
+      route('hosted').click();
       check(!btn('20 秒'),'extra long clip');
       check(doc.body.textContent.includes('¥0.24–¥0.30'),'estimate missing');
-      check(doc.body.textContent.includes('TSSL_HOSTED_TOKEN'),'missing setup instructions');
-      btn('托管说明').click();stage=.5;btn('重新读取托管配置').click();
-    }else if(stage===.5&&!id('modal').open){
       btn('填入示例').click();fits();stage=1;btn('选择角色').click();
     }else if(stage===1&&btn('使用')){
       btn('使用').click();
@@ -47,7 +50,7 @@ const tick=setInterval(()=>{
     }else if(stage===2&&id('feedback').textContent.includes('offline test')){
       check(!JSON.stringify(frame.contentWindow.localStorage).includes('canary'),'link persisted');
       btn('连续故事').click();
-      set('视频服务','hosted_s3');
+      set('托管传图方式','hosted_s3');
       btn('延至 60 秒').click();btn('设为 6 段 × 10 秒').click();
       check(doc.body.textContent.includes('¥2.40–¥3.00'),'long price');
       set('画质','high');check(!btn('一键成片'),'budget ignored');

@@ -57,7 +57,7 @@ async def lifespan(app):
         watchdog.stop()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev.2", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -471,6 +471,42 @@ def update_character(folder: str, name: str = Form(None), description: str = For
         raise HTTPException(status_code=500, detail=f"更新角色失败: {e}")
 
 
+class AppearanceNote(BaseModel):
+    detail: str = Field(max_length=400)
+    sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+def _appearance_entry(folder, filename):
+    try:
+        entries, _ = cast.prepare([dict(kind="char", folder=folder, image=filename)])
+        return entries[0]
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/characters/{folder}/appearance/{filename}")
+def read_appearance(folder: str, filename: str):
+    entry = _appearance_entry(folder, filename)
+    try:
+        return {"detail": cast.appearance(entry), "sha256": entry["sha256"]}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/characters/{folder}/appearance/{filename}")
+def save_appearance(folder: str, filename: str, note: AppearanceNote):
+    entry = _appearance_entry(folder, filename)
+    if entry["sha256"] != note.sha256:
+        raise HTTPException(409, "参考图已替换，请重新打开")
+    try:
+        save_json(cast.appearance_file(entry), {"detail": note.detail.strip()})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(507, "无法保存参考图细节") from exc
+    return {"saved": True}
+
+
 @app.delete("/api/characters/{folder}")
 def delete_character(folder: str):
     """删除角色（整个子文件夹）。"""
@@ -865,6 +901,20 @@ def _check_inputs(req):
     if "frame" in links and not m3.frame_available(len(paths)):
         raise ValueError("连续故事需要留出一个画面衔接图槽，请减少参考图或关闭尾帧衔接")
     return entries, paths
+
+
+@app.post("/api/prompt/strengthen")
+def strengthen_prompt(req: GenerateRequest):
+    """Explicit local redraft. No writer, uploader or generation queue."""
+    try:
+        entries, _ = _check_inputs(req)
+        lines = cast.appearance_lines(entries)
+        if not lines:
+            raise ValueError("请先选择带图的仓库角色")
+        script = cast.bind(req.script or req.theme, entries, req.theme)
+        return {"script": m1.with_visuals(script, lines), "cast_id": cast.fingerprint(entries)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.post("/api/prompt/preview")

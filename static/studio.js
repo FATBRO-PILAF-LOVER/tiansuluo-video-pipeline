@@ -319,7 +319,7 @@ function openCharacter(c,t,editing=false){
         await api('characters/'+enc(c.folder)+'/image/'+enc(image),undefined,'DELETE');
         await reopen();
       },true),'plain tiny danger'):null;
-      photos.append(h('div','photo',select,del));
+      photos.append(h('div','photo',select,image?button('外观细节',()=>editAppearance({image,folder:c.folder},c.name,()=>openCharacter(c,t)),'plain tiny'):null,del));
     }
   }
   async function reopen(){
@@ -337,6 +337,36 @@ function openCharacter(c,t,editing=false){
     p('每个角色使用一张图。多角度的三视图可作为同一张参考。'),
     row(button('返回仓库',()=>openLibrary(t),'outline'),t?use:button('完成',close,'strong')));
 }
+async function editAppearance(ref,name,back=close){
+  const url='characters/'+enc(ref.folder)+'/appearance/'+enc(ref.image);
+  const note=await api(url);
+  const input=area(note.detail,'外观细节','写清轮廓、材质、内部结构，以及多个同类物体要保留的细节。',()=>{},'',5);
+  input.maxLength=400;
+  modal(name+' · 外观细节',pic(imageURL(ref),name),
+    p('只对应这张图。优化提示词和编剧时会带上这些细节。已写好的单片可点「加强参考图」更新，直接使用原文时保持原样。'),
+    input,row(button('返回',back,'plain'),button('保存细节',async()=>{
+      await api(url,{detail:input.value,sha256:note.sha256},'PUT');
+      back();notice('已保存这张图的外观细节。');
+    },'strong')));
+}
+const hasRoleImage=t=>t.refs.some(r=>r.folder&&r.image);
+async function strengthen(t){
+  const original=t.job,source=original?original.plans[0].script:currentReview(t)?.script;
+  if(!source||busy(t))throw new Error('请先确认单片提示词。');
+  const data=await api('prompt/strengthen',{...base(t),video_backend:t.backend,script:source,theme:t.text,
+    cast_id:original?.cast_id||currentReview(t)?.cast_id||''});
+  if(task()!==t||busy(t)||t.job!==original||(!original&&currentReview(t)?.script!==source))return;
+  modal('加强参考图',p('将图片编号和外观细节写入生成稿。原片和最初输入保留。这一步不调用编剧，也不提交视频。'),
+    h('pre','actual-prompt',data.script),row(button('取消',close,'plain'),button('使用这份提示词',()=>{
+      if(t!==task()||busy(t)||t.job!==original)throw new Error('草稿已变化，请重新打开。');
+      const next=original?fresh(t.i):t;
+      if(original)hydrate(next,original);
+      next.review={...(!original?next.review:{}),...data,signature:signature(next)};
+      next.raw=false;drafts[t.i]=next;save(next);close();render();
+      $('editor').querySelector('.script')?.scrollIntoView({block:'center'});
+      notice('已更新草稿，尚未提交。');
+    },'strong')));
+}
 function renderRefs(t){
   const list=h('div','assets');let index=0;
   for(const ref of t.refs){
@@ -348,6 +378,7 @@ function renderRefs(t){
     thumb.setAttribute('aria-label','查看 '+name);
     const desc=ref.folder&&!c?'找不到角色，请重新选择':c?.description||(ref.kind==='env'?'场景与光线':c?'仅有名称，点击图片补充描述':'临时图片');
     const info=h('div','grow',h('strong','cut',name,' ',h('span','chip',caption)),p(desc,'small thumbdesc'));
+    if(c&&ref.image)info.append(button('外观细节',()=>editAppearance(ref,name),'plain tiny'));
     if(t.backend==='hosted'&&c&&ref.image&&!t.review){
       info.append(button('仅用角色描述',()=>assign(t,{...ref,image:''}),'plain tiny'));
     }
@@ -556,6 +587,7 @@ function renderReview(t){
   if(!r.unsavedId&&r.save_warning)panel.append(p(r.save_warning,'warn'));
   if(!isStory(t)){
     panel.append(area(r.script,'生成提示词','填写生成提示词',v=>{r.script=v;save(t);},'script',8));
+    if(hasRoleImage(t))panel.append(button('加强参考图',()=>strengthen(t),'outline tiny','image'));
   }else{
     const items=h('div');
     r.segments.forEach((seg,i)=>{
@@ -718,22 +750,52 @@ function hostedGuide(){
     p('选托管不会关闭正在计费的实例，请单独核对算力详情。','warn'),row(button('关闭',close,'plain'),reload));
 }
 function serviceChoices(){
-  const classic=caps.video==='direct'?'直连 ComfyUI':caps.video==='autodl'?'AutoDL 实例':'自管服务 · 未配置';
-  return [['classic',classic],['hosted','托管 · 文字或图片链接'],['hosted_s3','托管 · 私有存储自动传图']];
+  const classic=caps.video==='direct'?'直连 ComfyUI':caps.video==='autodl'?'租用实例 · 按开机时间':'自管服务 · 未配置';
+  return [['classic',classic],['hosted','平台托管 · 按视频秒数'+(caps.hosted?.configured?'':'（未配置）')]];
+}
+const serviceName=t=>hosted(t)?'平台托管':caps.video==='direct'?'直连 ComfyUI':'租用实例';
+function scriptSource(t,body){
+  if(isStory(t))return body.auto_plan?'自动编剧后生成':'沿用已确认的分镜';
+  return body.script?(body.script===body.theme?'使用原文':'使用已确认的提示词'):'自动优化后生成';
 }
 function servicePanel(t){
   if(!caps.hosted)return p('正在连接旧版工作台，尚无托管选项。请在任务完成并核对实例后退出旧服务，再双击 start.bat 启用新版。','warn');
-  const select=choice('视频服务',serviceChoices(),t.backend,v=>{
+  const remote=hosted(t),direct=caps.video==='direct',managed=caps.video==='autodl';
+  const connected=caps.hosted.configured;
+  function choose(v){
+    if(t.backend===v)return;
     if(v!=='classic'&&!hosted(t)&&t.quality==='high')t.quality='standard';
     t.backend=v;t.transition='auto';t.error='';save(t);render();
-  });
-  const panel=h('div','service',row(h('label','row','视频服务',select),button('托管说明',hostedGuide,'plain tiny','help')));
-  if(hosted(t)){
+  }
+  function card(id,title,subtitle,status,selected,action){
+    const node=pressed(button(h('span','',h('b','',title),small(subtitle),h('span','availability',status)),action,'route'),selected);
+    node.dataset.route=id;node.setAttribute('aria-label',title+' · '+subtitle+' · '+status);
+    return node;
+  }
+  const options=h('div','routes',
+    card('classic',direct?'直连 ComfyUI':'租用实例',direct?'由你的服务管理':'按开机时间计费',
+      direct||managed?'已配置 · 本机图直传':'未配置',!remote,()=>choose('classic')),
+    card('hosted','平台托管','按视频秒数计费',connected?'已配置 · 无需开机':'未配置 · 查看接入方法',remote,
+      ()=>connected?choose(remote?t.backend:'hosted'):hostedGuide()));
+  options.setAttribute('role','group');options.setAttribute('aria-label','视频服务');
+  const panel=h('div','service',row(h('b','','在哪里生成视频'),button('托管说明',hostedGuide,'plain tiny','help')),options);
+  if(remote){
+    if(imageCount(t)){
+      const pick=choice('托管传图方式',[['hosted','填写图片链接'],['hosted_s3','私有存储自动上传'+(caps.hosted.storage?'':'（未配置）')]],t.backend,choose);
+      pick.options[1].disabled=!caps.hosted.storage;
+      panel.append(row(h('label','row','参考图',pick)));
+    }else if(autoUpload(t)){
+      panel.append(button('改用纯文字托管',()=>choose('hosted'),'outline tiny'));
+    }
     const which=t.quality==='high'?'H3 2K':imageCount(t)?'H3 U24':'H3 文生视频';
     panel.append(row(h('b','',which),h('strong','',priceText(hostedPrice(t)))),
-      small((autoUpload(t)?'使用自有存储暂存图片。':imageCount(t)?'确认时按图号填入已有链接。':'只发送提示词和生成参数。')+
-        (isStory(t)?(canFrame(t)&&t.transition!=='cut'?'可用上一段尾帧作参考。':'各段独立生成后拼接。'):'')+'无需开机。'));
+      small((autoUpload(t)?'图片暂存至自己的私有存储。':imageCount(t)?'确认时须提供每张图的 HTTPS 链接。只有本机图片时建议选左边。':'只发送提示词和生成参数。')+
+        (isStory(t)?(canFrame(t)&&t.transition!=='cut'?'可用上一段尾帧作参考。':'各段独立生成后拼接。'):'')+'不会关闭已开机的实例。'));
+  }else{
+    panel.append(small(managed?'适合直接用角色仓库里的图片。需要时自动开机，开机限价 ¥'+caps.max_hourly+'/小时。':
+      direct?'直接向已连接的 ComfyUI 发送素材，工作台不管理开关机。':'请先连接实例或 ComfyUI，也可以选择平台托管。'));
   }
+  if(currentReview(t))panel.append(p('已保留'+(isStory(t)?'分镜':'优化稿')+'，换服务无需重新编剧。','kept'));
   return panel;
 }
 function hostedDialog(t,question,needLinks,unknown,action,offerRetrieval=false){
@@ -768,7 +830,7 @@ function confirmHosted(t,body){
   const assets=autoUpload(t)?'将把参考图及所需尾帧暂存到自有存储，并向 AutoDL 提供限时链接。':
     imageCount(t)?'将向 AutoDL 提供下方链接。':'本次不发送图片。';
   const count=isStory(t)?t.count-(t.source?.count||0):1;
-  const msg='AutoDL 托管 · '+caps.hosted.rates[t.quality][0]+' · 本次生成 '+count+' 段，'+priceText(hostedPrice(t))+
+  const msg='平台托管 · '+scriptSource(t,body)+' · '+caps.hosted.rates[t.quality][0]+' · 本次生成 '+count+' 段，'+priceText(hostedPrice(t))+
     '。按平台实际账单结算。'+assets;
   hostedDialog(t,msg,!autoUpload(t)&&imageCount(t),false,urls=>{close();return submit(t,body,urls);});
 }
@@ -786,6 +848,24 @@ function hostedResume(t){
     close();await poll(t,true);
   },pending&&remaining>0);
 }
+function renderSingleJob(t,job,idea,shots){
+  const request=job||t.request||{},clip=job?.clips?.[0];
+  const sent=clip?.prompt||job?.current_prompt;
+  const prompt=sent||job?.plans?.[0]?.script||request.script||currentReview(t)?.script;
+  const observed=!!(clip||job?.prompt_id||job?.prompt_ids?.length);
+  const state=observed?'已提交的提示词':job?.status==='unknown'?'回执待核对':job?.status==='failed'?'本次任务提示词':
+    job?.submitting?'正在提交的提示词':prompt?'本次生成提示词':'正在准备提示词';
+  const label=request.script&&request.script===idea?'原文模式':request.script?'已确认稿':'自动编剧';
+  const panel=stack(row(h('h2','',state),h('span','chip',serviceName(t))),
+    row(small(label+' · '+(request.duration_sec||t.duration)+' 秒 · '+t.ratio),small(prompt?prompt.length+' 字':'')),shots);
+  if(prompt){
+    panel.append(h('pre','actual-prompt',prompt));
+    if(idea&&idea!==prompt)panel.append(details('查看最初输入',p(idea,'callout')));
+  }else{
+    panel.append(p('编剧完成后会在这里显示用于生成的完整提示词。'),details('查看最初输入',p(idea)));
+  }
+  return panel;
+}
 function drawEditor(t){
   const target=$('editor');
   if(t.jobId){
@@ -793,10 +873,17 @@ function drawEditor(t){
     const info=job?.display_title||job?.story?.story_title||t.review?.story_title||(isStory(t)?'连续故事':'单条视频');
     const items=job?.story?.segments||job?.segments||[];
     const text=job?.outline||job?.theme||t.text||'正在读取原任务…';
+    const shots=job?.cast?.length?h('div','chips',job.cast.map(c=>h('span','chip',c.name||(c.kind==='env'?'场景图':'角色图'),c.picture?' · 图 '+c.picture:' · 文字'))):null;
+    if(!isStory(t)&&(job?.total||1)===1){
+      target.replaceChildren(renderSingleJob(t,job,text,shots));
+      return;
+    }
     const plan=h('div');
     for(let i=0;i<(job?.total||0);i++){
       const clip=job.clips?.[i];
-      const script=clip?.prompt||job.plans?.[i]?.script||items[i]?.prompt||job.script;
+      const active=i===job.segment_paths.length;
+      const live=active&&(job.prompt_id||job.submitting)?job.current_prompt:null;
+      const script=clip?.prompt||live||job.plans?.[i]?.script||items[i]?.prompt||job.script;
       const name=isStory(t)?(items[i]?.summary||'第 '+(i+1)+' 段'):'生成提示词';
       const label=h('span','grow',name);
       const link=job.links?.[i];
@@ -809,12 +896,11 @@ function drawEditor(t){
       if(isStory(t)&&i>0&&complete(t))
         contents.push(button('从第 '+(i+1)+' 段重拍',()=>revise(t,i),'outline','refresh'));
       const item=details(rowText,...contents);
-      item.className='shot';plan.append(item);
+      item.className='shot';item.open=active&&!complete(t);plan.append(item);
     }
-    const shots=job?.cast?.length?h('div','chips',job.cast.map(c=>h('span','chip',c.name||(c.kind==='env'?'场景图':'角色图'),c.picture?' · 图 '+c.picture:' · 文字'))):null;
     target.replaceChildren(stack(
-      row(h('h2','',info),h('span','chip',isStory(t)?(job?.total||t.count)+' 段':'单片')),
-      p(text,'callout'),shots,plan));
+      row(h('h2','',info),h('span','chip',serviceName(t)+' · '+(job?.total||t.count)+' 段')),
+      shots,plan,details('查看最初输入',p(text,'callout'))));
     return;
   }
   const story=isStory(t);
@@ -913,6 +999,8 @@ function showActions(t){
         if(n>0)btns.append(button('从第 '+(n+1)+' 段重拍',()=>revise(t,n),'outline','refresh'));
       }
       btns.append(button('修改创意',()=>revise(t,0),'outline','edit'));
+      if(t.job.status==='done'&&t.job.mode==='single'&&t.job.plans?.length===1&&hasRoleImage(t))
+        btns.append(button('加强参考图',()=>strengthen(t),'outline','image'));
       if(caps.hosted&&t.job.status==='done'&&(t.job.mode==='story'?
         (t.job.story?.segments||t.job.segments)?.length:t.job.plans?.length===1)){
         btns.append(button('同稿换服务',()=>compareDraft(t),'outline'));
@@ -942,7 +1030,7 @@ function showActions(t){
     actions.append(p(detail+(t.elapsed?' · '+t.elapsed+' 秒':'')+'。可以切换草稿，刷新后会继续查询。','callout'));
   }
   else if(hosted(t))actions.append(p(hostedProblem(t)||'托管按视频秒数计费。确认前不会提交，已有实例请另行核对。',hostedProblem(t)?'warn':'note'));
-  else if(caps.video==='unconfigured')actions.append(p(caps.hosted?.configured?'托管令牌已配置，请在「视频服务」中选择托管。':'连接视频服务后即可生成。'));
+  else if(caps.video==='unconfigured')actions.append(p(caps.hosted?.configured?'托管令牌已配置，请选择「平台托管」。':'连接视频服务后即可生成。'));
   else if(story&&noWriter&&!r)actions.append(p('故事拆段需要编剧，请接入本机模型或独立接口。','warn'));
   else if(caps.video==='autodl')actions.append(p('编剧预览不会开机。提交视频时如需启动，会先显示计费提示。'));
 }
@@ -1020,7 +1108,7 @@ function askSubmit(t){
     else text+=timingTitle(values)+'。';
     if(body.long_story)text+='本稿已超过 '+standardCap()+' 秒，请留意生成时间和费用。';
   }
-  confirmDialog('确认生成',text+msg,'开始生成',()=>{close();return submit(t,body);});
+  confirmDialog('确认生成',serviceName(t)+' · '+scriptSource(t,body)+'。'+text+msg,'开始生成',()=>{close();return submit(t,body);});
 }
 async function submit(t,body,urls=[]){
   if(t.jobId&&body.request_id!==t.jobId)return;
@@ -1055,7 +1143,7 @@ function hydrate(t,j){
 }
 function compareDraft(t){
   const old=t.job;
-  const options=serviceChoices().filter(([id])=>id!==t.backend);
+  const options=serviceChoices().filter(([id])=>id!==(hosted(t)?'hosted':'classic'));
   const pick=choice('对比服务',options,options[0][0],()=>{});
   modal('同稿换服务',p('沿用剧本、选角、画幅和各段秒数，不再调用编剧。画质和转场按目标服务重新选择。新拍会另计费，当前只创建草稿。'),
     field('对比服务',pick),p('原片会留在作品记录。优先使用空白草稿，若没有空位则在当前页编辑。','small'),
@@ -1092,6 +1180,7 @@ async function poll(t,force=false){
     const job=await api('generate/'+original);
     if(original!==t.jobId||drafts[t.i]!==t)return;
     const update=!before||before.status!==job.status||before.message!==job.message||
+      before.current_prompt!==job.current_prompt||before.prompt_id!==job.prompt_id||before.plans?.length!==job.plans?.length||
       before.clips?.length!==job.clips?.length||before.power_message!==job.power_message||before.released!==job.released||
       before.storage_error!==job.storage_error||
       before.soundtracks?.length!==job.soundtracks?.length;
@@ -1457,7 +1546,7 @@ function guide(){
     h('h3','','1　添加角色'),p('在角色仓库填写名称、外形与动作特征，选一张最清楚的参考图。也可以仅用文字。按本次选图顺序标注图号。'),
     h('h3','','2　选择编剧'),p('可选本机编剧、兼容 OpenAI 的独立接口，或已运行实例中的备用编剧。角色图会在生成时发送给视频服务，编剧只读取文字与图号。'),
     button('打开编剧设置',openWriter,'outline','wand'),
-    h('h3','','3　连接视频服务'),p('选用 AutoDL 托管、直连 ComfyUI 或 AutoDL 应用实例。改好 .env 后重启工作台。'),
+    h('h3','','3　选择生成方式'),p('本机有角色图时可选「租用实例」，按开机时间计费。希望按视频秒数计费时选「平台托管」，需单独配置令牌，传图还需图片链接或私有存储。切换服务会保留优化稿。'),
     button('如何使用托管',hostedGuide,'outline tiny','help'),
     h('pre','','本地或自管服务\nTSSL_COMFYUI_URL=http://127.0.0.1:8188\n\n或 AutoDL 应用实例\nTSSL_AUTODL_TOKEN\nTSSL_AUTODL_INSTANCE_UUID'),
     h('h3','','4　选择时长'),p('单片可按秒选择。故事能统一设置，也可逐段修改。'+

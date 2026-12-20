@@ -3,6 +3,50 @@ from tests.support import *
 
 
 class RolesAndStories(Isolated):
+    def test_image_detail_is_bound_to_content_and_final_prompt(self):
+        actor = self.actor()
+        path = "/api/characters/阿圆/appearance/pose.png"
+        original = self.api.get(path).json()
+        self.assertEqual(original["detail"], "")
+        detail = "正圆的透明球体，内部固定三枚小铃。"
+        self.assertEqual(self.api.put(path, json=dict(original, detail=detail)).status_code, 200)
+        self.assertEqual(self.api.get(path).json()["detail"], detail)
+        (Path(config.UPLOAD_DIR)/"river.png").write_bytes(b"river")
+        refs = [{"kind":"env","image":"river.png"},actor]
+        entries, _ = cast.prepare(refs)
+        with patch.object(planner.writer, "complete", return_value=json.dumps(film(2))) as write:
+            result = planner.generate_story_segments("许多圆球", entries=entries, count=2, seconds=5)
+        self.assertIn(detail, write.call_args.args[1])
+        for seg in result["segments"]:
+            self.assertIn("<Subject 1> 阿圆 = <Picture 2>",seg["prompt"])
+            self.assertEqual(seg["prompt"].count(detail),1)
+            self.assertNotIn("no duplicate subjects",seg["prompt"])
+        with patch.object(planner.writer, "complete", return_value=json.dumps(film(1))):
+            single = planner.generate_script("许多圆球", entries=entries, duration=5)
+        self.assertIn(detail,single)
+        self.assertNotIn(detail,cast.bind("原文", entries))
+        self.assertNotIn(detail,character_lib.get_character("阿圆")["description"])
+        (Path(config.CHARACTER_LIB_DIR)/"阿圆"/"pose.png").write_bytes(b"replacement")
+        self.assertEqual(self.api.put(path, json=original).status_code,409)
+        self.assertEqual(self.api.get(path).json()["detail"], "")
+        self.assertIn(self.api.get(path.replace("pose.png","info.json")).status_code,(400,404))
+
+    def test_strengthen_old_script_without_writing_or_submitting(self):
+        ref = self.actor()
+        entries, _ = cast.prepare([ref])
+        script = cast.bind("自定义镜头",entries)
+        body = dict(theme="主题",script=script,ref_images=[ref],cast_id=cast.fingerprint(entries))
+        with patch.object(planner.writer,"complete",side_effect=AssertionError("unexpected writer")):
+            stronger = self.api.post("/api/prompt/strengthen",json=body).json()["script"]
+            self.assertIn("Visual match: <Subject 1> 阿圆 = <Picture 1>", stronger)
+            self.assertIn("自定义镜头", stronger)
+            for backend in ("classic","hosted"):
+                edited = dict(body, script=stronger, video_backend=backend)
+                self.assertEqual(self.api.post("/api/prompt/strengthen",json=edited).json()["script"],stronger)
+                self.assertEqual(self.api.post("/api/prompt/preview",json=edited).json()["script"],stronger)
+                self.assertEqual(self.api.post("/api/prompt/preview",json=body).json()["script"],script)
+            self.assertFalse(s._jobs)
+
     def test_chapter_offsets_follow_output_frames(self):
         clips = [{"fps":24, "frames":n} for n in [124, 119, 119, 119]]
         result = {"fps":24, "frames":481}

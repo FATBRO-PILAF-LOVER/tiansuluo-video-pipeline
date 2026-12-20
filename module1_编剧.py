@@ -29,7 +29,7 @@ _SINGLE_FIELDS = ("summary", "setting", "start_frame", "action", "camera", "end_
 _SINGLE_DIRECTOR = """Direct ONE continuous video shot. Answer only the requested JSON.
 summary: one short Chinese sentence, using the supplied names. Other fields: concise English.
 Keep exact actors, order, direction, repetitions and anatomy. Keep props separate unless asked.
-One instance per character even on a multi-view sheet. Refer to <Subject 1> etc, never Picture tags.
+Treat multiple views as one identity. Follow requested counts. For repeated objects match each to its source. Refer to <Subject 1> etc, never Picture tags.
 setting: place and style. start_frame: visible positions before the action. action: 20–45 words describing the requested movement only. camera: framing and one move at most. end_frame: final positions after the action. sound: synchronized audio. No captions or speech unless requested."""
 
 
@@ -83,7 +83,7 @@ def _parse_plan(raw, count):
 
 
 _DIRECTOR = """You direct short original films with visually distinct, causal beats. Output a single valid JSON object only.
-The user supplies a theme, a cast and a timeline. Preserve the cast exactly. The same character may appear at several angles on one reference sheet. Show one copy per character. Respect the physical limits in the description.
+The user supplies a theme, a cast and a timeline. Preserve the cast exactly. Multiple views on one sheet show one identity. Follow requested counts. Match each repeated object to its own reference. Respect the physical limits in the description.
 Use the exact order, actor, cause and number of events in the story. Every requested one-time action belongs to ONE segment in the entire film. When it is over, describe only its settled result. A change of framing, distance or point of view can advance the story without adding another action. Keep the cast's physical capabilities separate from the actual plot.
 Keep each prop and each character physically separate unless the story requires contact. Keep the full face and the important prop inside the frame. Preserve the same side of the action axis across continuous shots. Do not reveal a later result in the setting, object description or earlier shots. Describe one camera movement at most per shot.
 Write only title and summary in simplified Chinese. All visual instructions in concise English.
@@ -175,20 +175,21 @@ def shot_lengths(count, seconds, durations=None, *, long_story=False):
 
 def _draft(theme, entries, count, seconds, ratio, instance_uuid, cues=None, progress=None, durations=None):
     rows = cast.definitions(entries, theme)
+    visuals = cast.appearance_lines(entries)
     single = count == 1 and writer.provider() == "local"
     system = _SINGLE_DIRECTOR if single else _DIRECTOR
     if any(_is_default_subject(row) for row in rows):
         system += ("\n安全约束（不要把安全示例写进故事）：" + config.CONTENT_REDLINE
                    + "\n" + config.CHARACTER_NAME + " 的动作边界（只有剧情需要才做）：" + config.ACTION_GUIDE)
     if single:
-        user = json.dumps({"story_idea": theme, "cast_and_location": rows,
+        user = json.dumps({"story_idea": theme, "cast_and_location": rows+visuals,
                            "delivery": f"{seconds}s, {ratio}"}, ensure_ascii=False)
         raw = writer.complete(system, user, instance_uuid=instance_uuid,
                               schema=_object(dict.fromkeys(_SINGLE_FIELDS, {"type":"string"})),
                               on_text=(lambda text: progress(len(text), 0)) if progress else None)
         plan = _single_plan(raw)
         fixes = _align_actions(plan, rows)
-        return {**_render(plan, rows, seconds, ratio), "adjustments": fixes}
+        return {**_render(plan, rows, seconds, ratio, visuals=visuals), "adjustments": fixes}
     if count > 1:
         system += ("\n连续镜头必须保持事件顺序。先在心中分清起始状态、触发动作和结果。"
                    "setting 和 motif 只写不变的环境与材质，不写会变化的亮灭、开合、姿态或位置。"
@@ -209,7 +210,7 @@ def _draft(theme, entries, count, seconds, ratio, instance_uuid, cues=None, prog
               if durations else f"{seconds}s each")
     user = json.dumps({
         "story_idea": theme,
-        "cast_and_location": rows,
+        "cast_and_location": rows+visuals,
         "timeline": {str(i): task for i, task in enumerate(arc, 1)},
         "continuity": "Follow the user's specified timing first. Describe the result of each event only after it happens. No invented contact, impacts or extra reactions.",
         "delivery": f"{count} clips, {timing}, {ratio}. Chinese titles and summaries. All other fields in English.",
@@ -221,10 +222,27 @@ def _draft(theme, entries, count, seconds, ratio, instance_uuid, cues=None, prog
                           on_text=on_text if progress else None)
     plan = _parse_plan(raw, count)
     fixes = _align_actions(plan, rows)
-    return {**_render(plan, rows, seconds, ratio, durations=durations), "adjustments": fixes}
+    return {**_render(plan, rows, seconds, ratio, durations=durations, visuals=visuals), "adjustments": fixes}
 
 
-def _render(plan, definitions, seconds, ratio, *, durations=None):
+_COUNT_RULE = ("Follow the number requested in the action. Each repeated object keeps its reference shape "
+               "and internal details. Do not show extra actors, text or turnaround views.")
+
+
+def with_visuals(script, lines):
+    """Update only the studio's own image guidance. Never touch existing jobs or raw submissions."""
+    if not lines:
+        return script
+    script = script.replace("Show only the actual scene, with no text, no duplicate subjects or turnarounds.", _COUNT_RULE)
+    script = re.sub(r"(?m)^Visual match: <Subject \d+> .*? = <Picture \d+>\. .*\n", "", script)
+    block = "\n".join(lines) + "\n"
+    for marker in ("retention_analysis:\n", "detailed_description:\n"):
+        if marker in script:
+            return script.replace(marker, marker+block, 1)
+    return block + script
+
+
+def _render(plan, definitions, seconds, ratio, *, durations=None, visuals=()):
     start = plan["start_frame"]
     segments = []
     settings = plan["setting"]
@@ -245,7 +263,7 @@ summary:
 [reference generation] Create a {length}-second cinematic video, {ratio}. {beat['summary']}
 
 retention_analysis:
-{retention}\nPreserve character proportions, face, colors and materials. Follow the changing distance and scale in the action. Show only the actual scene, with no text, no duplicate subjects or turnarounds.
+{retention}\nPreserve character proportions, face, colors and materials. Follow the changing distance and scale in the action. {_COUNT_RULE}
 
 detailed_description:
 {context}
@@ -260,7 +278,7 @@ overall_soundscape:
 non_diegetic_music:
 None, natural synchronous sound only."""
         segments.append({"id": i, "duration_sec": length, "summary": beat["summary"],
-                         "opening": start, "ending": end, "prompt": script})
+                         "opening": start, "ending": end, "prompt": with_visuals(script, visuals)})
         start = end
     return {"story_title": plan["title"], "total_segments": len(segments),
             "setting": plan["setting"], "motif": plan["motif"], "segments": segments}

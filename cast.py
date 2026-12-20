@@ -62,6 +62,42 @@ def fingerprint(entries):
     return hashlib.sha256(json.dumps(entries, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def appearance_file(entry):
+    """Notes belong to this exact image, independent of its position in a draft."""
+    digest = entry.get("sha256", "")
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("请选择一张角色参考图")
+    path = character_lib.folder_path(entry["folder"]) / f"appearance_{digest}.json"
+    if path.is_symlink():
+        raise ValueError("图像细节文件无效")
+    return path
+
+
+def appearance(entry):
+    path = appearance_file(entry)
+    if not path.is_file():
+        return ""
+    try:
+        note = json.loads(path.read_text(encoding="utf-8-sig"))["detail"]
+        if isinstance(note, str) and len(note) <= 400:
+            return " ".join(note.split())
+    except (ValueError, OSError, TypeError, KeyError):
+        pass
+    raise ValueError("无法读取图像细节，请在角色仓库核对 " + path.name)
+
+
+def appearance_lines(entries):
+    # Subjects count text-only roles too, while pictures also count locations.
+    lines = []
+    for number, entry in enumerate((e for e in entries if e["kind"] == "char"), 1):
+        if not entry.get("folder") or not entry.get("picture"):
+            continue
+        detail = appearance(entry)
+        source = f"<Subject {number}> {entry['name']} = <Picture {entry['picture']}>"
+        lines.append(f"Visual match: {source}. {detail or 'Preserve silhouette, proportions, materials and fine details.'}")
+    return lines
+
+
 def for_count(count, kinds=None):
     return [{"kind": kind, "picture": i, "name": "", "description": "", "folder": ""}
             for i, kind in enumerate(kinds or ["char"]*count, 1)]

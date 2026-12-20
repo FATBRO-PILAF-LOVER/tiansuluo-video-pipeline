@@ -128,6 +128,21 @@ textarea.idea,.idea:focus{padding:0;border:0!important;box-shadow:none!important
 .service label{font-weight:560;min-width:0;flex:1}
 .service select{font-size:13px;min-width:0;width:auto;max-width:100%;height:34px;padding:4px 8px}
 .service strong{font-variant-numeric:tabular-nums;color:#315d42}
+.routes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.route{position:relative;display:block;text-align:left;border:1px solid #dbe1da;background:white;padding:11px 12px;min-width:0}
+.route>span{display:grid;gap:3px}
+.route b{font-size:15px;padding-right:16px}
+.route .availability{font-size:12px;font-weight:500;color:#6b716f}
+.route[aria-pressed=true]{background:#e6f3eb;border-color:#357662;box-shadow:inset 0 0 0 1px #357662}
+.route[aria-pressed=true] .availability,.kept{color:#286349}
+.route::after{content:"";position:absolute;right:10px;top:13px;width:15px;height:15px;border-radius:50%;border:1px solid #c6d1ca}
+.route[aria-pressed=true]::after{content:"✓";background:#226550;color:white;border-color:#226550;font:bold 12px/15px sans-serif;text-align:center}
+.service .kept{margin:0;font-weight:550}
+.actual-prompt{max-height:490px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;scrollbar-width:thin}
+@media(max-width:480px){
+ .service{padding:10px}.routes{gap:6px}.route{padding:9px 8px}.route::after{right:7px;top:11px}
+ .route .availability{font-size:11px}.route b{font-size:14px}
+}
 .settings{border-top:1px solid var(--line);padding-top:17px;display:grid;gap:11px}
 .settings>div{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .settings select{height:34px;font-size:13px;padding:4px 8px;width:auto}

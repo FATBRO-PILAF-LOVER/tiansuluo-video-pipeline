@@ -91,7 +91,7 @@ const tick=setInterval(()=>{
    swap.click();btn('创建对比草稿').click();
    if(!btn('导出分镜'))return report('comparison lost storyboard');
    if(!doc.body.textContent.includes('10 秒预估'))return report('comparison lost timing');
-   if(doc.querySelector('select[aria-label="视频服务"]')?.value!=='hosted')return report('comparison lost backend');
+   if(doc.querySelector('[data-route="hosted"]')?.ariaPressed!=='true')return report('comparison lost backend');
    if(get('idea').value!=='演示')return report('comparison lost outline');
    report('ok');
  }else if(v?.error)report('playback error '+v.error.code);
@@ -99,17 +99,18 @@ const tick=setInterval(()=>{
 </script>"""
 
 
-def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=False):
+def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=False, prompt=False):
     calls, results, unexpected, visits = [], [], [], []
     intercepted = []
     finished = threading.Event()
     if playback:
         job = s._jobs[playback]
-        last = media.chapter_starts(job["clips"], job["media"])[-1]
+        last = (media.chapter_starts(job["clips"], job["media"]) or [0])[-1]
         html = (PLAYER.replace("WIDTH", str(width)).replace("COUNT", str(job["total"]))
                 .replace("OFFSET", str(last)))
-    elif board or hosted:
-        script = Path(__file__).with_name("ui_hosted.js" if hosted else "ui_storyboard.js").read_text(encoding="utf-8")
+    elif board or hosted or prompt:
+        file = "ui_prompt.js" if prompt else "ui_hosted.js" if hosted else "ui_storyboard.js"
+        script = Path(__file__).with_name(file).read_text(encoding="utf-8")
         html = PAGE.split("<script>")[0].replace("WIDTH", str(width)) + "<script>" + script + "</script>"
     else:
         html = PAGE.replace("WIDTH", str(width)).replace("DISPLAY", "true" if snapshot else "false")
@@ -136,6 +137,10 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                 return self.reply(html.encode(), "text/html;charset=utf-8")
             if board and path == "/board-fixture":
                 return self.reply(json.dumps(board).encode(), "application/json")
+            if prompt and intercepted and path == "/api/generate/"+intercepted[0]["request_id"]:
+                job = dict(intercepted[0], mode="single", total=1, segment_paths=[], clips=[], message="等待实例",
+                           status="booting", plans=[], cast=[])
+                return self.reply(json.dumps(job).encode(), "application/json")
             if hosted and len(intercepted) >= 2 and path == "/api/generate/"+intercepted[1]["request_id"]:
                 job = dict(intercepted[1], mode="story", total=6, segment_paths=[], clips=[],
                            plans=[dict(duration_sec=10, script="演示")]*6, message="模拟断线",
@@ -155,12 +160,14 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                     pass  # Switching clips cancels the old video request.
                 return
             if path in ("/", "/api/capabilities", "/api/characters", "/api/writer/setup",
-                        "/api/instance/status") or path.startswith("/static/") or (hosted and path.startswith("/api/characters/")):
+                        "/api/instance/status") or path.startswith("/static/") or ((hosted or prompt or playback) and path.startswith("/api/characters/")):
                 r = case.api.get(path)
-                if hosted and path == "/api/capabilities":
+                if (hosted or prompt) and path == "/api/capabilities":
                     caps = r.json()
                     caps.update(video="unconfigured",writer={"configured":True,"provider":"local","label":"本机编剧"})
                     caps["hosted"].update(configured=False,storage=False)
+                    if prompt:
+                        caps.update(video="autodl",max_hourly=3)
                     return self.reply(json.dumps(caps).encode(),"application/json")
                 if board and path == "/api/capabilities":
                     # Expose the confirmation dialog. The handler below never forwards a render.
@@ -183,7 +190,17 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                 calls.append(json.loads(data))
                 r = case.api.post(self.path, json=calls[-1])
                 return self.reply(r.content, "application/json", r.status_code)
-            if hosted and self.path == "/api/hosted/reload":
+            if playback and self.path == "/api/prompt/strengthen":
+                r = case.api.post(self.path, json=json.loads(data))
+                return self.reply(r.content, "application/json", r.status_code)
+            if prompt and self.path.startswith("/api/drafts/"):
+                calls.append(json.loads(data))
+                reply = {"status":"done","result":{"script":"OPTIMIZED: green ball on blue water"}}
+                return self.reply(json.dumps(reply).encode(), "application/json")
+            if prompt and self.path == "/api/generate":
+                intercepted.append(json.loads(data))
+                return self.reply(b'{}', "application/json")
+            if (hosted or prompt) and self.path == "/api/hosted/reload":
                 cfg = dict(s.hosted.capabilities(), configured=True, storage=True)
                 return self.reply(json.dumps(cfg).encode(), "application/json")
             if hosted and self.path == "/api/hosted/story/generate":
@@ -248,6 +265,14 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
     case.assertEqual(results, ["ok"], f"viewport {width}px, {len(calls)} preview(s), {unexpected}")
     case.assertFalse(unexpected)
     case.assertEqual(list(s._jobs), [playback] if playback else [])
+    if prompt:
+        case.assertEqual(len(calls), 1)
+        case.assertEqual(len(intercepted), 1)
+        case.assertEqual(intercepted[0]["theme"], calls[0]["theme"])
+        case.assertEqual(intercepted[0]["script"], "OPTIMIZED: green ball on blue water")
+        case.assertNotIn("video_backend", intercepted[0])
+        print("PASS", width, "px optimized prompt retained across service changes and displayed during boot")
+        return
     if hosted:
         case.assertEqual(len(intercepted),3)
         first,second,recovery=intercepted
@@ -342,6 +367,7 @@ def main():
             for width in (390,1280):
                 dest=args.preview_dir.resolve()/f"hosted-{width}.png" if args.preview_dir else None
                 run(case,args.browser,width,snapshot=dest,hosted=True)
+                run(case,args.browser,width,prompt=True)
     finally:
         case.doCleanups()
 
