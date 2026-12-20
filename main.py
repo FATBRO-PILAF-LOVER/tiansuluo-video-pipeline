@@ -137,7 +137,8 @@ def arguments(argv=None):
     p.add_argument("--seconds", type=int, help="单片秒数或故事中每段统一的秒数")
     p.add_argument("--durations", metavar="秒,秒,…", help="逐段指定故事时长，如 --story 3 --durations 5,12,7")
     p.add_argument("--ratio", choices=["9:16", "16:9", "1:1"])
-    p.add_argument("--quality", choices=["draft", "standard", "high"], default="standard")
+    p.add_argument("--quality", choices=["draft", "standard", "detail", "hd", "high"], default="standard",
+                   help="托管多图可选 detail（1088p 增强）或 hd（1080p 极速）")
     p.add_argument("--video-backend", choices=["classic", "hosted", "hosted_s3"], default="classic",
                    help="生成服务。hosted 纯文字，hosted_s3 自动传图，均按秒收费")
     mode = p.add_mutually_exclusive_group()
@@ -193,6 +194,8 @@ def arguments(argv=None):
         positions.add(position)
     if a.video_backend != "classic" and not a.generate:
         p.error("--video-backend 仅用于 --generate，续接使用原任务服务")
+    if a.quality in ("detail","hd") and a.video_backend != "hosted_s3":
+        p.error("增强和极速模式需要参考图，命令行请选择 hosted_s3")
     return a
 
 

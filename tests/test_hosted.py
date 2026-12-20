@@ -9,6 +9,7 @@ from urllib.parse import urlsplit, parse_qs
 
 from tests.support import Isolated, config, film, planner, requests, s, sample, video
 import hosted_h3 as h
+import temp_media
 import main
 
 
@@ -171,6 +172,17 @@ class Hosted(Isolated):
         self.assertFalse(self.posts)
         self.assertFalse(s._jobs)
 
+    def test_detail_preserves_index_and_quote(self):
+        ref = self.actor()
+        for args in ({}, {"ref_images":[ref],"hosted_urls":[self.image],"aspect_ratio":"1:1"}):
+            r = self.api.post("/api/hosted/generate",json={**self.payload,"quality":"detail",**args})
+            self.assertEqual(r.status_code,400)
+        done=self.run_one(ref_images=[ref],hosted_urls=[self.image],quality="detail",duration_sec=15)
+        w, body = self.posts[0]
+        self.assertEqual((w,body["mode"],body["resolution"]), (h.DETAIL,"高质模式","1088p竖(1088*1920)"))
+        q=done["hosted_quote"]
+        self.assertEqual((q["low_fen"],q["high_fen"]),(75,90))
+
     def test_2k_landscape(self):
         self.run_one(ref_images=[self.actor()],hosted_urls=[self.image],quality="high",aspect_ratio="16:9")
         self.assertEqual(self.posts[0][0],h.TWO_K)
@@ -291,6 +303,90 @@ class Hosted(Isolated):
         self.assertFalse(self.run_one("failed")["can_retry_start"])
         self.assertEqual(self.api.post(f"/api/generate/{self.key}/retry-start").status_code,409)
         self.assertEqual(len(self.posts),1)
+
+    def test_public_upload_needs_fresh_consent_and_is_not_saved(self):
+        ref = self.actor()
+        request = dict(self.payload, video_backend="hosted_temp", ref_images=[ref], quality="hd")
+        with patch.object(s, "TemporaryMedia", side_effect=self.forbidden):
+            for changes in ({}, {"allow_public_upload":False},
+                            {"allow_public_upload":True,"aspect_ratio":"1:1"},
+                            {"allow_public_upload":True,"hosted_urls":[self.image]},
+                            {"video_backend":"classic","quality":"hd"}):
+                data = {**request,**changes}
+                route = "/api/generate" if data["video_backend"]=="classic" else "/api/hosted/generate"
+                self.assertEqual(self.api.post(route, json=data).status_code, 400)
+            self.assertEqual(self.api.post("/api/prompt/preview", json=request).status_code, 200)
+        self.assertFalse(self.posts)
+        media = SimpleNamespace(stage=lambda path,digest: self.image, link=lambda key:key)
+        self.swap(s, "TemporaryMedia", lambda:media)
+        done = self.run_one(**request, allow_public_upload=True)
+        self.assertEqual(done["hosted_quote"]["high_fen"],78)
+        self.assertEqual(self.posts[0][0], h.FULL_HD)
+        self.assertEqual(self.posts[0][1]["resolution"], "1080p竖")
+        self.assertNotIn("allow_public_upload", done)
+        self.assertNotIn(self.marker,s._checkpoint(self.key).read_text("utf8"))
+        self.assertEqual(self.api.post("/api/hosted/generate", json=request).status_code, 200)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_public_resume_retrieves_without_reupload_and_requires_new_approval(self):
+        stages = []
+        def stage(path, digest=None):
+            stages.append(digest)
+            return self.image
+        self.swap(s, "TemporaryMedia", lambda: SimpleNamespace(stage=stage,link=lambda key:key))
+        self.swap(config,"POLL_TIMEOUT_SEC",.02)
+        self.fault = "second"
+        self.assertEqual(self.story(video_backend="hosted_temp",ref_images=[self.actor()],
+                                    allow_public_upload=True).status_code,200)
+        self.wait_job(self.key,"paused")
+        self.assertEqual(len(stages),2)
+        self.assertEqual(self.resume().status_code,409)
+        self.fault = ""
+        self.assertEqual(self.resume(retrieve_only=True).status_code,200)
+        self.wait_job(self.key,"paused")
+        self.assertEqual((len(stages),len(self.posts)), (2,2))
+        self.assertEqual(self.resume().status_code,409)
+        self.assertEqual(self.resume(allow_public_upload=True).status_code,200)
+        done = self.wait_job(self.key,"done")
+        self.assertEqual(done["links"],["cut","frame","frame"])
+        self.assertEqual((len(stages),len(self.posts)), (4,3))
+
+    def test_temp_png_and_signed_link_verification(self):
+        from module4_拼接 import end_frame
+        path = end_frame(str(self.root/"shot.mp4"))
+        name = "c"*32+".png"
+        page = "https://tmpfiles.org/456/"+name
+        signed = "https://tmpfiles.org/dl/123.sig/456/"+name
+        received = []
+        def transfer(client,method,url,**kw):
+            self.assertNotIn("Authorization",kw.get("headers",{}))
+            self.assertFalse(kw["allow_redirects"])
+            if method == "POST":
+                self.assertEqual(url,"https://tmpfiles.org/api/v1/upload")
+                self.assertEqual(kw["data"],{"expire":"3600"})
+                anonymous,data,mime=kw["files"]["file"]
+                self.assertEqual((anonymous,mime),(name,"image/png"))
+                received.append(data)
+                result=Reply()
+                result.json=lambda: {"status":"success","data":{"url":page}}
+                return result
+            if url==page:
+                result=Reply()
+                result.text=f'<a href="https://elsewhere.invalid/dl/a/456/{name}">x</a><a href="{signed}">get</a>'
+                return result
+            self.assertEqual(url,signed)
+            return Reply(content=received[0] if self.fault!="corrupt" else b"not a png")
+        self.swap(requests.Session,"request",transfer)
+        with patch.object(temp_media.uuid,"uuid4",return_value=SimpleNamespace(hex="c"*32)):
+            store=temp_media.TemporaryMedia()
+            with self.assertRaises(ValueError):
+                store.stage(path,"0"*64)
+            key=store.stage(path)
+            self.assertEqual(store.link(key),signed)
+            self.fault="corrupt"
+            with self.assertRaises(RuntimeError):
+                store.link(key)
+            self.assertEqual(len(received),1)
 
     def test_private_storage_uses_actual_tail_frame_and_one_writer_request(self):
         calls = []

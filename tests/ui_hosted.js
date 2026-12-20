@@ -38,6 +38,23 @@ const tick=setInterval(()=>{
     }else if(stage===1&&btn('使用')){
       btn('使用').click();
       check(!!btn('仅用角色描述'),'text-only role missing');
+      check(select('托管传图方式').value==='hosted_s3','private storage not preferred');
+      set('托管传图方式','hosted_temp');set('画质','hd');
+      check(doc.body.textContent.includes('¥0.78'),'1080p price missing');
+      set('画质','detail');
+      check(doc.body.textContent.includes('¥0.30–¥0.36'),'1088p price missing');
+      btn('一键成片').click();
+      check(id('modal').textContent.includes('tmpfiles.org')&&!btn('开始生成'),'missing public consent');
+      check(!id('modal').querySelector('input[type=url]'),'auto upload asking for links');
+      id('modal').querySelector('input[type=checkbox]').click();
+      check(!!btn('开始生成'),'confirmation blocked');
+      stage=1.5;btn('开始生成').click();
+    }else if(stage===1.5&&id('feedback').textContent.includes('temporary blocked')){
+      check(!JSON.stringify(frame.contentWindow.localStorage).includes('allow_public_upload'),'consent persisted');
+      btn('一键成片').click();
+      check(!btn('开始生成'),'old consent reused');
+      btn('取消').click();stage=1;
+      set('托管传图方式','hosted');
       set('画质','high');set('画幅','1:1');
       check(!btn('一键成片'),'2K square enabled');
       set('画幅','9:16');set('画质','standard');

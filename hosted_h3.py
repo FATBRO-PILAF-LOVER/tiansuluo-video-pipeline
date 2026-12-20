@@ -21,8 +21,13 @@ ROOT = "https://autodl.art/api/v1/comfyui/comfyui_workflow"
 TEXT = "minimax_h3_lightx2v_no_pic"
 U24 = "minimax_h3_zm_u24"
 TWO_K = "minimax_h3_adl_int8_2k"
+FULL_HD = "minimax_h3_adl_int8_1080p"
+DETAIL = "minimax_h3_802"
+LARGE = {"hd": FULL_HD, "high": TWO_K}
 # Resolution, off-peak and peak estimates in fen per generated second.
-RATES = {"draft": ("480p", 3, 4), "standard": ("768p", 4, 5), "high": ("1440p", 18, 18)}
+RATES = {"draft": ("480p", 3, 4), "standard": ("768p", 4, 5),
+         "detail": ("1088p", 5, 6),
+         "hd": ("1080p", 13, 13), "high": ("1440p", 18, 18)}
 STORAGE = ("ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY", "SECRET_KEY")
 ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
 MAX_DOWNLOAD = 1024**3
@@ -59,7 +64,7 @@ def _limit():
 
 
 def capabilities():
-    return {"configured": bool(_env("TOKEN")), "rates": RATES, "limit_fen": _limit(),
+    return {"configured": bool(_env("TOKEN")), "rates": RATES, "limit_fen": _limit(), "temporary": True,
             "storage": all(_env("S3_"+k) for k in STORAGE) and importlib.util.find_spec("boto3") is not None}
 
 
@@ -95,17 +100,26 @@ def quote(req, durations, n_images):
     storage = req.video_backend == "hosted_s3"
     if storage and (not n_images or not options["storage"]):
         raise ValueError("自动传图需要本地参考图、私有 S3 配置及 boto3")
-    if req.quality == "high" and (not n_images or req.aspect_ratio == "1:1"):
-        raise ValueError("2K 托管需要 1–7 张图，只支持横屏或竖屏")
-    workflow = TWO_K if req.quality == "high" else U24 if n_images else TEXT
-    slots = 7 if workflow == TWO_K else 9
+    if req.video_backend == "hosted_temp" and not n_images:
+        raise ValueError("临时传图需要本机图片，纯文字请选普通托管")
+    if req.quality in LARGE and (not n_images or req.aspect_ratio == "1:1"):
+        raise ValueError("1080p 和 2K 托管需要 1–7 张图，只支持横屏或竖屏")
+    if req.quality == "detail" and (not n_images or req.aspect_ratio == "1:1"):
+        raise ValueError("画质增强需要 1–9 张图，只支持横屏或竖屏")
+    workflow = LARGE.get(req.quality, U24 if n_images else TEXT)
+    if req.quality == "detail":
+        workflow = DETAIL
+    slots = 7 if req.quality in LARGE else 9
     if n_images > slots:
         raise ValueError(f"当前托管工作流最多使用 {slots} 张图片")
     res, low, high = RATES[req.quality]
     seconds = sum(durations)
     if seconds * high > options["limit_fen"]:
         raise ValueError(f"高峰估价 ¥{seconds*high/100:.2f} 超出单次提交上限 ¥{options['limit_fen']/100:.2f}，请调整时长、画质或 TSSL_HOSTED_MAX_YUAN")
-    return {"workflow": workflow, "resolution": res+{"9:16":"竖", "16:9":"横", "1:1":"(1:1)"}[req.aspect_ratio],
+    resolution = res+{"9:16":"竖", "16:9":"横", "1:1":"(1:1)"}[req.aspect_ratio]
+    if workflow == DETAIL:
+        resolution += "(1088*1920)" if req.aspect_ratio == "9:16" else "(1920*1088)"
+    return {"workflow": workflow, "resolution": resolution,
             "seconds": seconds, "low_fen": seconds*low, "high_fen": seconds*high, "slots": slots}
 
 
@@ -117,7 +131,7 @@ def validate_links(urls, expected):
 
 
 def check_prompt(script, workflow):
-    limit = 15000 if workflow == TWO_K else 20000
+    limit = 15000 if workflow in LARGE.values() else 20000
     if not script.strip() or len(script) > limit:
         raise ValueError(f"托管提示词需在 1 至 {limit} 字符内，请精简后再试")
 
@@ -128,6 +142,7 @@ def payload(plan, script, duration, images, seed):
             or bool(images) != (plan["workflow"] != TEXT)):
         raise ValueError("托管工作流与分段时长或图片数不匹配")
     return {"prompt": script, "duration": duration, "resolution": plan["resolution"],
+            **({"mode": "高质模式"} if plan["workflow"] == DETAIL else {}),
             "seed": seed % 2147483647, **{f"ref_image_{i}": validate_url(url) for i,url in enumerate(images)}}
 
 
@@ -205,7 +220,7 @@ def _request(path, body=None):
 
 
 def submit(workflow, body):
-    if workflow not in (TEXT, U24, TWO_K):
+    if workflow not in (TEXT, U24, TWO_K, FULL_HD, DETAIL):
         raise ValueError("未知托管工作流")
     data = _request(workflow, body)
     task = data.get("task_id")

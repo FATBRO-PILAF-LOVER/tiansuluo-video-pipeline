@@ -102,6 +102,7 @@ const tick=setInterval(()=>{
 def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=False, prompt=False):
     calls, results, unexpected, visits = [], [], [], []
     intercepted = []
+    temp_calls = []
     finished = threading.Event()
     if playback:
         job = s._jobs[playback]
@@ -203,6 +204,9 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
             if (hosted or prompt) and self.path == "/api/hosted/reload":
                 cfg = dict(s.hosted.capabilities(), configured=True, storage=True)
                 return self.reply(json.dumps(cfg).encode(), "application/json")
+            if hosted and self.path == "/api/hosted/generate" and json.loads(data)["video_backend"]=="hosted_temp":
+                temp_calls.append(json.loads(data))
+                return self.reply(b'{"detail":"temporary blocked"}', "application/json", 400)
             if hosted and self.path == "/api/hosted/story/generate":
                 intercepted.append(json.loads(data))
                 return self.reply(b'{}', "application/json")
@@ -274,6 +278,10 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
         print("PASS", width, "px optimized prompt retained across service changes and displayed during boot")
         return
     if hosted:
+        case.assertEqual(len(temp_calls),1)
+        case.assertTrue(temp_calls[0]["allow_public_upload"])
+        case.assertEqual(temp_calls[0]["quality"],"detail")
+        case.assertNotIn("hosted_urls",temp_calls[0])
         case.assertEqual(len(intercepted),3)
         first,second,recovery=intercepted
         case.assertEqual(recovery, dict(retrieve_only=True, hosted_urls=[], task_id=""))
@@ -284,7 +292,7 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
         case.assertNotIn("hosted_urls",second)
         case.assertEqual((second["count"],second["seconds"],second["long_story"]),(6,10,True))
         case.assertEqual(second["transition"],"auto")
-        print("PASS",width,"px hosted estimate, link privacy, 2K guard, S3 continuity, retrieve only (blocked)")
+        print("PASS",width,"px public consent, 1088p/1080p, link privacy, 2K guard, S3 continuity, retrieve only (blocked)")
         return
     if board:
         case.assertEqual(len(calls), 5)

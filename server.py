@@ -44,6 +44,7 @@ import module2_提示词转换 as m2
 import module3_生成 as m3
 import module4_拼接 as module4
 import hosted_h3 as hosted
+from temp_media import TemporaryMedia
 import character_lib as clib
 
 @asynccontextmanager
@@ -57,7 +58,7 @@ async def lifespan(app):
         watchdog.stop()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev.2", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev.3", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -258,13 +259,14 @@ class Inputs(BaseModel):
 
 
 class VideoRequest(Inputs):
-    video_backend: Literal["classic", "hosted", "hosted_s3"] = "classic"
+    video_backend: Literal["classic", "hosted", "hosted_s3", "hosted_temp"] = "classic"
+    allow_public_upload: bool = Field(default=False, strict=True, exclude=True)
     # Temporary reference links are only passed to this worker, never serialized.
     hosted_urls: list[SecretStr] = Field(default_factory=list, exclude=True, max_length=9)
     request_id: str = Field(default="", pattern="^[a-f0-9]{32}$|^$")
     ref_audios: list = Field(default_factory=list)
     cast_id: str = ""
-    quality: Literal["draft", "standard", "high"] = "standard"
+    quality: Literal["draft", "standard", "detail", "hd", "high"] = "standard"
     shutdown_after: bool = False
     exact_aspect: bool = True
 
@@ -863,12 +865,12 @@ def _links(req, selected=None):
         return []
     mode = selected or req.transition
     if req.video_backend != "classic":
-        slots = 7 if req.quality == "high" else 9
-        can_frame = req.video_backend == "hosted_s3" and sum(bool(r.get("image")) for r in req.ref_images) < slots
+        slots = 7 if req.quality in hosted.LARGE else 9
+        can_frame = req.video_backend in ("hosted_s3", "hosted_temp") and sum(bool(r.get("image")) for r in req.ref_images) < slots
         if mode == "motion":
             raise ValueError("托管 API 不支持实例的运动与声音缓存")
         if mode == "frame" and not can_frame and req.continuity:
-            raise ValueError("强制尾帧需要私有存储自动传图，并预留一个图槽")
+            raise ValueError("强制尾帧需要自动传图，并预留一个图槽")
         mode = "frame" if mode != "cut" and can_frame else "cut"
     # A new revision does not assume that the old instance or its latent files still exist.
     links = []
@@ -884,6 +886,8 @@ def _links(req, selected=None):
 
 
 def _check_inputs(req):
+    if req.video_backend == "classic" and req.quality in ("hd", "detail"):
+        raise ValueError("所选画质仅用于平台托管，请重新选择实例画质")
     if req.ref_audios:
         raise ValueError("参考音频暂未接入，请移除后提交")
     entries, paths = cast.prepare(req.ref_images)
@@ -1047,6 +1051,8 @@ def _enqueue(req, story):
                 raise HTTPException(409, "请求编号已用于其他内容")
             return {"job_id": job_id, "status": job["status"], "total": job["total"]}
         try:
+            if req.video_backend == "hosted_temp" and not req.allow_public_upload:
+                raise ValueError("需要确认本次向 tmpfiles.org 临时公开传图，未提交任务")
             entries, paths = _check_inputs(req)
             module4._ffmpeg_path()
             previous_paths, previous_clips = [], []
@@ -1146,6 +1152,7 @@ def hosted_story_generate(req: StoryGenerateRequest):
 
 
 class Recovery(BaseModel):
+    allow_public_upload: bool = Field(default=False, strict=True)
     task_id: str = Field(default="", pattern=r"^[a-zA-Z0-9_-]{8,128}$|^$")
     hosted_urls: list[SecretStr] = Field(default_factory=list, max_length=9)
     retrieve_only: bool = False
@@ -1164,6 +1171,11 @@ def resume(job_id: str, recovery: Recovery | None = None):
                 raise HTTPException(409, "请仅在回执不明时提供原托管任务编号")
             if recovery.retrieve_only and (urls or not (job.get("prompt_id") or recovery.task_id)):
                 raise HTTPException(409, "仅取回需要原任务编号，无需提供图片链接")
+            pending = bool(job.get("prompt_id") or recovery.task_id)
+            if (job["request"]["video_backend"] == "hosted_temp" and not recovery.retrieve_only
+                    and len(job["segment_paths"]) + int(pending) < job["total"]
+                    and not recovery.allow_public_upload):
+                raise HTTPException(409, "请确认续拍时向 tmpfiles.org 临时公开传图，或只取回已提交段")
             if recovery.task_id and any(recovery.task_id in x.get("prompt_ids", [])
                                         for x in _jobs.values() if _is_hosted(x)):
                 raise HTTPException(409, "此编号已经绑定过，请核对调用日志")
@@ -1379,9 +1391,10 @@ def _hosted_pipeline(job_id, job, urls):
                     raise ValueError("工作流、时长或估价发生变化，未提交新分段")
                 for k in range(i, total):
                     hosted.check_prompt(_hosted_script(job, k, len(local)), plan["workflow"])
-                if req.video_backend == "hosted_s3":
-                    _save(job_id, status="uploading", message="正在向自有私有存储暂存参考图")
-                    media = hosted.PrivateMedia()
+                if req.video_backend in ("hosted_s3", "hosted_temp"):
+                    public = req.video_backend == "hosted_temp"
+                    _save(job_id, status="uploading", message="正在向 tmpfiles.org 临时传图" if public else "正在向自有私有存储暂存参考图")
+                    media = TemporaryMedia() if public else hosted.PrivateMedia()
                     hashes = [e["sha256"] for e in entries if e["picture"]]
                     keys = [media.stage(f, digest) for f, digest in zip(local, hashes, strict=True)]
                 else:
