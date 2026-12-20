@@ -26,13 +26,14 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 import config
 import cast
 from local_files import save_json
 import writer
 import storyboard
+import story_timing
 from writer_install import WriterInstaller
 import workflow_profiles as profiles
 import hashlib
@@ -55,7 +56,7 @@ async def lifespan(app):
         watchdog.stop()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.6", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.7", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -272,6 +273,7 @@ class GenerateRequest(VideoRequest):
 
 
 class StoryGenerateRequest(VideoRequest):
+    long_story: StrictBool = False
     continuity: bool = True
     transition: Literal["auto", "motion", "frame", "cut"] = "frame"
     outline: str = ""
@@ -297,6 +299,7 @@ class OptimizeRequest(ReferenceHints):
 
 
 class StoryOptimizeRequest(ReferenceHints):
+    long_story: StrictBool = False
     outline: str
     count: int = Field(3, ge=2, le=6)
     seconds: int = Field(6, ge=4, le=48)
@@ -574,6 +577,8 @@ def capabilities():
             "min_story_seconds": config.STORY_SEGMENT_DURATION_MIN,
             "max_story_seconds": config.STORY_SEGMENT_DURATION_MAX,
             "story_limit": config.STORY_TOTAL_DURATION_MAX,
+            "long_story_limit": min(story_timing.LONG_LIMIT,
+                                    config.STORY_SEGMENT_MAX * config.STORY_SEGMENT_DURATION_MAX),
             "workflow": m3.profile_name(), "max_images": m3.image_limit(),
             "profile": profiles.selected(), "motion": profiles.selected() == "h3",
             "writer_setup": _installer.snapshot(),
@@ -610,7 +615,7 @@ def _write_script(req, story=False, progress=None):
         raise HTTPException(400, "请检查主题及参考图数量")
     try:
         if story:
-            m1.shot_lengths(req.count, req.seconds, req.durations)
+            m1.shot_lengths(req.count, req.seconds, req.durations, long_story=req.long_story)
             m1.timeline_cues(req.cues, req.count)
         entries, _ = cast.prepare(req.ref_images)
         if not entries and req.ref_image_count:
@@ -632,7 +637,7 @@ def _write_script(req, story=False, progress=None):
                       "writer": writer.status(), "cast": entries}
             if story:
                 data = m1.generate_story_segments(text, count=req.count, seconds=req.seconds, cues=req.cues,
-                                                  durations=req.durations, **kwargs)
+                                                  durations=req.durations, long_story=req.long_story, **kwargs)
                 return {**data, **common}
             script = m1.generate_script(text, duration=req.duration_sec, **kwargs)
             result = {**m1.parse_script_to_segments(script), **common}
@@ -683,6 +688,7 @@ class DraftRequest(ReferenceHints):
     seconds: int = Field(5, ge=4, le=48)
     cues: list[str] = Field(default_factory=list, max_length=6)
     durations: list[StrictInt] = Field(default_factory=list, max_length=6)
+    long_story: StrictBool = False
 
 
 _draft_lock = threading.Lock()
@@ -753,14 +759,14 @@ def start_draft(draft_id: str, req: DraftRequest):
     path = _draft_file(draft_id)
     try:
         if req.mode == "story":
-            m1.shot_lengths(req.count, req.seconds, req.durations)
+            m1.shot_lengths(req.count, req.seconds, req.durations, long_story=req.long_story)
             m1.timeline_cues(req.cues, req.count)
-        elif req.durations or req.cues:
+        elif req.durations or req.cues or req.long_story:
             raise ValueError("单片请使用单片时长和画面描述")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     # Empty fields introduced in later versions must not invalidate old IDs.
-    omitted = {k for k in ("cues", "durations") if not getattr(req, k)}
+    omitted = {k for k in ("cues", "durations", "long_story") if not getattr(req, k)}
     digest = hashlib.sha256(req.model_dump_json(exclude=omitted).encode()).hexdigest()
     with _draft_lock:
         if path in _unsaved_drafts or path.exists():
@@ -964,9 +970,9 @@ def _enqueue(req, story):
             if story and req.auto_plan:
                 if req.reuse_count or req.source_job_id or req.segments or not req.outline.strip():
                     raise ValueError("自动成片只需要故事主题和分段参数，请勿同时提交已有分镜")
-                m1.shot_lengths(req.count, req.seconds, req.durations)
+                m1.shot_lengths(req.count, req.seconds, req.durations, long_story=req.long_story)
             elif story:
-                m1.validate_segments(req.segments)
+                m1.validate_segments(req.segments, long_story=req.long_story)
                 if req.durations and req.durations != [seg["duration_sec"] for seg in req.segments]:
                     raise ValueError("逐段时长与分镜不一致，未提交")
                 previous_paths, previous_clips = _reusable(req, entries)
@@ -1141,7 +1147,7 @@ def _make_plans(job_id, job, req, entries, uid=None):
         _save(job_id, status="writing", message=f"编剧正在把主题拆为 {req.count} 段")
         with _writer:
             film = m1.generate_story_segments(req.outline, entries=entries, count=req.count, cues=req.cues,
-                                              seconds=req.seconds, durations=req.durations,
+                                              seconds=req.seconds, durations=req.durations, long_story=req.long_story,
                                               ratio=req.aspect_ratio, instance_uuid=uid,
                                               progress=report)
         themes = [seg["summary"] for seg in film["segments"]]

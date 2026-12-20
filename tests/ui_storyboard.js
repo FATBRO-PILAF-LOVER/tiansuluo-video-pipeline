@@ -1,4 +1,4 @@
-// This file is injected only into the test harness. Never send a video request.
+// Only in the offline harness. It intercepts the final form and never forwards it.
 const frame=document.querySelector("iframe");
 let step=-2, board, exported;
 fetch("/board-fixture").then(r=>r.json()).then(b=>{board=b;});
@@ -27,6 +27,18 @@ const tick=setInterval(()=>{
       setSeconds("shotSeconds0",24);
       setSeconds("shotSeconds1",24);
       check(doc.querySelector(".timing .warn")&&id("storyTotal").textContent==="共 58 秒","missing limit warning");
+      find("延至 60 秒").click();
+      check(!doc.querySelector(".timing .warn")&&id("storyTotal").textContent==="共 58 秒","extension changed timings");
+      check(!overflow(),"limit toggle overflow");
+      find("设为 6 段 × 10 秒").click();
+      check(id("shotSeconds5").value==="10"&&id("storyTotal").textContent==="共 60 秒","wrong minute preset");
+      setSeconds("shotSeconds4",11);
+      check(doc.querySelector(".timing .warn")&&id("storyTotal").textContent==="共 61 秒","missing hard limit");
+      setSeconds("shotSeconds4",10);
+      find("恢复 48 秒").click();
+      check(doc.querySelector(".timing .warn")&&id("storyTotal").textContent==="共 60 秒","silent trim");
+      const count=doc.querySelector('select[aria-label="段数"]');
+      count.value="4";count.dispatchEvent(new Event("change"));
       const uniform=doc.querySelector('select[aria-label="统一时长"]');
       uniform.value="6";uniform.dispatchEvent(new Event("change"));
       check(id("storyTotal").textContent==="共 24 秒"&&!overflow(),"uniform duration failed");
@@ -42,6 +54,8 @@ const tick=setInterval(()=>{
       edit(id("idea"),"保留原来的草稿");
       doc.querySelector(".cue-editor").open=true;
       edit(id("cue-1"),"只出现一次");
+      find("延至 60 秒").click();
+      check(!find("设为 6 段 × 10 秒"),"preset could replace directed beats");
       check(!overflow(),"cue layout");
       find("导入分镜").click();
       const files=new DataTransfer();
@@ -54,6 +68,10 @@ const tick=setInterval(()=>{
       find("载入草稿 2").click();step++;
     }else if(step===2&&shot(2)){
       check(id("idea").value===board.outline,"wrong outline");
+      check(find("延至 60 秒"),"limit leaked to a different draft");
+      const firstText=field("第 1 段提示词").value;
+      find("延至 60 秒").click();
+      check(!find("设为 6 段 × 10 秒")&&field("第 1 段提示词").value===firstText,"preset could overwrite review");
       check(id("cue-1").value===board.cues[1],"lost cue");
       setSeconds("shotSeconds1",12);
       setSeconds("shotSeconds2",7);
@@ -95,16 +113,43 @@ const tick=setInterval(()=>{
     }else if(step===5&&exported){
       check(exported.segments.map(x=>x.duration_sec).join(",")==="5,12,7","changed duration on export");
       check(exported.segments[2].cut===true&&exported.cast_id===board.cast_id,"lost cut or role");
-      check(!exported.request_id&&!exported.source_job_id&&!exported.auto_plan,"leaked job settings");
+      check(!exported.request_id&&!exported.source_job_id&&!exported.auto_plan&&!("long_story" in exported),"leaked job settings");
       find("草稿 1").click();
       check(id("idea").value==="保留原来的草稿"&&id("cue-1").value==="只出现一次","lost first draft");
       find("草稿 2").click();
       frame.contentWindow.location.reload();step++;
     }else if(step===6&&shot(0)){
+      check(find("恢复 48 秒"),"draft cap lost on reload");
       check(id("shotSeconds1").value==="12"&&id("storyTotal").textContent==="共 24 秒","lost times on refresh");
       check(field("第 2 段提示词").value.includes("保留这句自定义开场"),"lost edits after reload");
       open(0);
       check(modal.scrollWidth<=modal.clientWidth+1,"edit dialog overflow");
+      id("close").click();
+      find("草稿 3").click();
+      find("连续故事").click();
+      find("导入分镜").click();
+      find("试用一分钟分镜").click();step++;
+    }else if(step===7&&find("载入草稿 3")){
+      check(modal.textContent.includes("纸船漂流")&&modal.textContent.includes("共 60 秒"),"wrong minute preview");
+      check(modal.scrollWidth<=modal.clientWidth+1,"minute dialog overflow");
+      find("载入草稿 3").click();step++;
+    }else if(step===8&&shot(5)){
+      check(!find("生成 6 段并合成")&&id("storyTotal").textContent==="共 60 秒","board enabled long mode");
+      check(doc.querySelector(".timing .warn"),"no warning for long import");
+      find("延至 60 秒").click();
+      check(!doc.querySelector(".timing .warn")&&!overflow(),"invalid long timing");
+      check(id("cue-5").closest("label").textContent.includes("50–60 秒"),"wrong final cue time");
+      setSeconds("shotSeconds4",11);
+      check(!find("生成 6 段并合成"),"can submit over 60 seconds");
+      setSeconds("shotSeconds4",10);
+      find("生成 6 段并合成").click();
+      check(modal.textContent.includes("6 段 × 10 秒")&&modal.textContent.includes("费用"),"missing long notice");
+      find("取消").click();
+      find("生成 6 段并合成").click();
+      find("开始生成").click();step++;
+    }else if(step===9&&shot(5)&&doc.body.textContent.includes("offline test")){
+      check(id("storyTotal").textContent==="共 60 秒"&&!overflow(),"form lost after rejected submission");
+      doc.querySelector(".timing").scrollIntoView({block:"center"});
       stop("ok");
     }
     if(id("modalError"))throw new Error(id("modalError").textContent.slice(0,100));

@@ -105,6 +105,9 @@ textarea.idea,.idea:focus{padding:0;border:0!important;box-shadow:none!important
 .timing button.time-preset:hover{border-color:var(--green)}
 .timing-grid{display:grid;grid-template-columns:repeat(var(--shots),minmax(0,1fr));gap:10px}
 .timing-grid:has(>:nth-child(5)){--shots:3!important}
+.timing-limit{border-top:1px solid #dce8df;padding-top:10px}
+.timing-limit .small{font-variant-numeric:tabular-nums}
+.timing-limit button{color:var(--green);min-height:30px}
 .timing-shot{display:grid;gap:4px;min-width:0;font-size:13px;color:#385e51}
 .timing-shot .small{font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .timing-track{display:flex;gap:3px;border-radius:5px;overflow:hidden}

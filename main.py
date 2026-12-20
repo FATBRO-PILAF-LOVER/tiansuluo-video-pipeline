@@ -9,6 +9,8 @@ from pathlib import Path
 
 import requests
 
+import story_timing
+
 
 def request(client, url, body=None):
     r = client.request("GET" if body is None else "POST", url, json=body,
@@ -69,6 +71,8 @@ def execute(args, client):
         board = request(client, base+"story/review", read_board(args.board))
         if not args.generate:
             return board
+        story_timing.check_total(sum(shot["duration_sec"] for shot in board["segments"]),
+                                 long_story=args.long_story)
         # Whitelist creative fields only. Never import a request ID, billing options or job state.
         fields = {k: board[k] for k in ("story_title", "outline", "aspect_ratio", "ref_images",
                                          "cast_id", "cues", "segments")}
@@ -89,6 +93,8 @@ def execute(args, client):
                 fields["cues"][int(position)-1] = text.strip()
     elif not args.board:
         fields.update(theme=args.theme, duration_sec=args.seconds or 6)
+    if args.long_story:
+        fields["long_story"] = True
     key = args.request_id or uuid.uuid4().hex
     if not re.fullmatch(r"[0-9a-f]{32}", key):
         raise ValueError("--request-id 应为 32 位小写十六进制")
@@ -118,6 +124,8 @@ def arguments(argv=None):
     p.add_argument("--character", help="角色仓库名称或文件夹")
     p.add_argument("--image", help="该角色已有的图片文件名")
     p.add_argument("--story", type=int, choices=range(2, 7), help="连续故事的段数")
+    p.add_argument("--long-story", action="store_true",
+                   help=f"仅本次允许总长超过 {story_timing.DEFAULT_LIMIT} 秒，最多 {story_timing.LONG_LIMIT} 秒")
     p.add_argument("--cue", nargs=2, action="append", metavar=("段号", "剧情"),
                    help="为某一段指定剧情，可重复使用，其他段落由编剧衔接")
     p.add_argument("--seconds", type=int, help="单片秒数或故事中每段统一的秒数")
@@ -149,6 +157,8 @@ def arguments(argv=None):
         p.error("--request-id 仅用于提交编剧或生成")
     if a.story and not (a.generate or a.write_only):
         p.error("--story 需要 --write-only 或 --generate")
+    if a.long_story and not (a.story or (a.board and a.generate)):
+        p.error("--long-story 仅用于 --story 或 --board 配合 --generate。仅预览分镜无需开启")
     if a.seconds is not None and a.seconds < (4 if a.story else 1):
         p.error("单片至少 1 秒，连续故事每段至少 4 秒")
     if a.durations is not None:
@@ -158,8 +168,14 @@ def arguments(argv=None):
         if len(values) != a.story or not all(re.fullmatch(r"[0-9]{1,2}", v) for v in values):
             p.error("请按段数填写逗号分隔的整秒时长")
         a.durations = list(map(int, values))
-        if min(a.durations) < 4 or sum(a.durations) > 48:
-            p.error("每段至少 4 秒，总时长最多 48 秒")
+        if min(a.durations) < 4:
+            p.error("连续故事每段至少 4 秒")
+    if a.story:
+        total = sum(a.durations) if a.durations else a.story * (a.seconds or 5)
+        try:
+            story_timing.check_total(total, long_story=a.long_story)
+        except ValueError as exc:
+            p.error(str(exc) + ("（--long-story）" if total <= story_timing.LONG_LIMIT else ""))
     positions = set()
     for position, text in a.cue or []:
         if not a.story or position not in {str(i) for i in range(1, a.story+1)}:

@@ -48,7 +48,8 @@ def review(board: Board):
     expected = cast.fingerprint(entries) if entries else ""
     if board.cast_id != expected:
         raise ValueError("分镜中的角色描述或参考图与本机不一致，请先恢复原角色资料和图片")
-    planner.validate_segments(data["segments"])
+    # This is a local text preview. A board cannot grant permission to render a longer story.
+    planner.validate_segments(data["segments"], long_story=True)
     data["cues"] = planner.timeline_cues(data["cues"], len(board.segments))
     for i, shot in enumerate(data["segments"], 1):
         if shot["id"] != i:

@@ -101,7 +101,7 @@ function setStorage(k,v){
 const key='tssl.studio.v2.';
 const jobKey=i=>'tssl.job.'+i;
 const fresh=i=>({
-  i,mode:'single',text:'',ratio:'9:16',duration:6,count:4,seconds:5,durations:[],quality:'standard',
+  i,mode:'single',text:'',ratio:'9:16',duration:6,count:4,seconds:5,durations:[],longStory:false,quality:'standard',
   refs:[],cues:[],transition:'auto',shutdown:true,review:null,raw:false,jobId:null,job:null,source:null,
   request:null,writing:false,polling:false,selected:-1,error:''
 });
@@ -136,16 +136,19 @@ function lengths(t){
 }
 const totalSeconds=t=>isStory(t)?lengths(t).reduce((a,b)=>a+b,0):t.duration;
 const mixed=values=>values.some(x=>x!==values[0]);
-const storyCap=()=>caps.story_limit??48;
+const standardCap=()=>caps.story_limit??48;
+const longCap=()=>Math.max(standardCap(),caps.long_story_limit??0);
+const storyCap=t=>t.longStory===true?longCap():standardCap();
 const storyMin=()=>caps.min_story_seconds??4;
 const storyMax=()=>caps.max_story_seconds??Math.min(48,caps.max_seconds);
 function validTiming(t){
   if(!isStory(t))return Number.isInteger(t.duration)&&t.duration>=1&&t.duration<=caps.max_seconds;
-  return totalSeconds(t)<=storyCap()&&lengths(t).every(x=>Number.isInteger(x)&&x>=storyMin()&&x<=storyMax());
+  return totalSeconds(t)<=storyCap(t)&&lengths(t).every(x=>Number.isInteger(x)&&x>=storyMin()&&x<=storyMax());
 }
 function timingData(t){
   const values=lengths(t);
-  return {seconds:values[0],...(mixed(values)?{durations:values}:{})};
+  return {seconds:values[0],...(mixed(values)?{durations:values}:{}),
+    ...(t.longStory===true&&totalSeconds(t)>standardCap()?{long_story:true}:{})};
 }
 function timingTitle(values){
   const total=values.reduce((a,b)=>a+b,0);
@@ -208,7 +211,7 @@ function reset(t,keep=false){
   const clean=fresh(t.i);
   if(keep){
     Object.assign(clean,{mode:t.mode,text:t.text,ratio:t.ratio,duration:t.duration,refs:t.refs,
-      count:t.count,seconds:t.seconds,durations:t.durations,quality:t.quality,transition:t.transition,shutdown:t.shutdown,
+      count:t.count,seconds:t.seconds,durations:t.durations,longStory:t.longStory,quality:t.quality,transition:t.transition,shutdown:t.shutdown,
       review:t.review,raw:t.raw,cues:t.cues});
   }
   drafts[t.i]=clean;save(clean);render();
@@ -408,19 +411,25 @@ function importBoard(t){
     catch{throw new Error('无法读取 JSON，请使用工作台导出的分镜文件。');}
     if(picker.files[0]===file)await reviewInput(data);
   },'strong');
-  const sample=button('试用三段示例',async()=>{
-    await reviewInput(async()=>{
-      const res=await fetch('/static/river-story.json',{cache:'no-store'});
+  function sample(label,file){
+    return button(label,()=>reviewInput(async()=>{
+      const res=await fetch('/static/'+file,{cache:'no-store'});
       if(!res.ok)throw new Error('示例文件未找到，请检查工作台安装目录。');
       return res.json();
-    });
-  },'outline');
+    }),'outline');
+  }
+  const samples=[];
+  if(storyMax()>=12)samples.push(sample('试用三段示例','river-story.json'));
+  if(longCap()>=60&&storyMax()>=10)samples.push(sample('试用一分钟分镜','river-minute.json'));
   async function reviewInput(input){
     if(picker.disabled||!picker.isConnected)return;
-    picker.disabled=sample.disabled=read.disabled=true;
+    for(const el of [picker,read,...samples])el.disabled=true;
     let board;
     try{board=await api('story/review',typeof input==='function'?await input():input);}
-    finally{picker.disabled=sample.disabled=false;read.disabled=!picker.files.length;}
+    finally{
+      for(const el of [picker,...samples])el.disabled=false;
+      read.disabled=!picker.files.length;
+    }
     if(!picker.isConnected||!$('modal').open||t!==task())return;
     const occupied=!!(t.text.trim()||t.review||t.refs.length||t.cues?.some(Boolean));
     const empty=drafts.find(d=>!d.jobId&&!d.writing&&!d.text&&!d.refs.length&&!d.cues?.some(Boolean));
@@ -441,6 +450,8 @@ function importBoard(t){
     modal('核对分镜',h('h3','',board.story_title),p(board.outline,'callout'),
       p(timingTitle(board.segments.map(s=>s.duration_sec))+' · '+board.aspect_ratio+
         ' · '+board.ref_images.length+' 个参考项已核对'),
+      board.segments.reduce((n,s)=>n+s.duration_sec,0)>standardCap()?
+        p('这份分镜超过 '+standardCap()+' 秒。载入后可手动延长本稿上限，或缩短段落。','warn'):null,
       ...board.segments.map((s,i)=>details('第 '+(i+1)+' 段 · '+s.summary,h('pre','',s.prompt))),
       p(replacing?'没有空闲草稿。继续会替换当前未提交的内容，请先确认已保存。':
         '只载入文字和本机参考项，不会调用编剧或启动算力。画质与转场恢复为默认值。',replacing?'warn':'note'),
@@ -449,7 +460,8 @@ function importBoard(t){
   read.disabled=true;picker.onchange=()=>{read.disabled=!picker.files.length;};
   modal('导入分镜',p('选择工作台导出的 JSON。需要本机保留同一份角色资料和参考图。'),
     field('分镜文件 · 最大 1 MB',picker),read,
-    p('还没有分镜？用《纸船过桥》试试预览和修改，无需安装编剧或连接算力。','callout'),sample);
+    samples.length?p('试试纸船的故事。示例可以直接预览和修改，无需安装编剧或连接算力。','callout'):null,
+    ...samples);
 }
 // Only offer structured editing when the four generated lines are unambiguous.
 // Plain, imported or deeply edited prompts always keep the full-text editor.
@@ -593,6 +605,15 @@ function cueEditor(t){
 function secondOptions(min,max){
   return Array.from({length:Math.max(0,max-min+1)},(_,i)=>[i+min,(i+min)+' 秒']);
 }
+function timingWarning(t){
+  const total=totalSeconds(t),limit=storyCap(t);
+  if(lengths(t).some(n=>!Number.isInteger(n)||n<storyMin()||n>storyMax()))
+    return '请核对每段的时长，当前工作流支持 '+storyMin()+'–'+storyMax()+' 整秒。';
+  const reduce='请至少缩短 '+(total-limit)+' 秒';
+  if(limit===longCap())return '已超过 '+limit+' 秒上限，'+reduce+'。';
+  if(total<=longCap())return reduce+'，或点「延至 '+longCap()+' 秒」保留全部时长。';
+  return '当前上限为 '+limit+' 秒，'+reduce+'。即使延至 '+longCap()+' 秒，也需缩短 '+(total-longCap())+' 秒。';
+}
 function durationPanel(t){
   const story=isStory(t),total=totalSeconds(t);
   const host=h('div','timing');
@@ -617,9 +638,25 @@ function durationPanel(t){
       picks.append(h('label','timing-shot',h('span','',name),input,small(input.disabled?'沿用原片':range)));
     });
     host.append(bar,picks);
-    if(!validTiming(t))host.append(p(total>storyCap()?
-      '超出 '+(total-storyCap())+' 秒。请缩短部分段落，总计最多 '+storyCap()+' 秒。':
-      '当前设置不支持这组时长。每段需在 '+storyMin()+'–'+storyMax()+' 秒内。','warn'));
+    const limit=storyCap(t),extended=limit>standardCap();
+    if(longCap()>standardCap()){
+      const toggle=button(extended?'恢复 '+standardCap()+' 秒':'延至 '+longCap()+' 秒',()=>{
+        t.longStory=!extended;t.error='';save(t);render();
+        $('storyLimitToggle')?.focus({preventScroll:true});
+      },'outline tiny');
+      toggle.id='storyLimitToggle';
+      const controls=h('div','row wrap timing-limit',small('本稿上限 '+limit+' 秒'),toggle);
+      host.append(controls);
+      if(extended){
+        const preset=limit>=60&&storyMax()>=10&&!t.review&&!t.source&&!t.cues?.some(c=>c?.trim())&&
+          !(values.length===6&&values.every(n=>n===10));
+        if(preset)controls.append(button('设为 6 段 × 10 秒',()=>{
+          t.count=6;setTiming(t,10);
+        },'tiny outline'));
+        host.append(small('只对本稿生效。长片可能耗时更多、费用更高，实际片长按模型帧数取整。'));
+      }
+    }
+    if(!validTiming(t))host.append(p(timingWarning(t),'warn'));
   }else{
     const presets=h('div','timing-presets');
     const values=[...new Set([6,10,15,20,caps.max_seconds].filter(n=>n<=caps.max_seconds))].sort((a,b)=>a-b);
@@ -634,7 +671,8 @@ function durationPanel(t){
     if(!validTiming(t))host.append(p('请重新选择当前工作流支持的时长。','warn'));
   }
   if((story?Math.max(...lengths(t)):t.duration)>10)
-    host.append(small('长镜头可能需要更多显存和生成时间，实际片长会按模型帧数取整。'));
+    host.append(small(story&&storyCap(t)>standardCap()?'单段越长，所需显存通常也越多。':
+      '长镜头可能需要更多显存和生成时间，实际片长会按模型帧数取整。'));
   return host;
 }
 function drawEditor(t){
@@ -719,7 +757,7 @@ function drawEditor(t){
     if(!caps.frame)transitions.splice(1,1);
     if(caps.motion)transitions.splice(1,0,['motion','运动与声音']);
     settings.append(row(h('label','row','转场',choice('转场',transitions,t.transition,v=>update('transition',v))),
-      p('自动合成 · 上限 '+storyCap()+' 秒')));
+      p('按段生成 · 自动合成')));
   }else if(!currentReview(t)){
     settings.append(row(check('直接用原文，跳过编剧',t.raw||!canWrite(),v=>update('raw',v)),
       button('预览提示词',()=>preview(t),'plain tiny','eye')));
@@ -791,6 +829,7 @@ function showActions(t){
 async function draft(t){
   if(t.writing||t.jobId)return;
   if(!t.text.trim())throw new Error('请先写下主题。');
+  if(!validTiming(t))throw new Error('请先核对时长。');
   const fields=isStory(t)?{outline:t.text,count:t.count,...timingData(t),cues:activeCues(t)}:{theme:t.text,duration_sec:t.duration};
   t.elapsed=0;t.draftProgress=null;t.pendingDraft={id:requestID(),signature:signature(t),body:{...base(t),mode:t.mode,...fields}};
   t.error='';t.writing=true;save(t);render();
@@ -837,6 +876,7 @@ function requestID(){
 }
 function requestFor(t){
   const r=currentReview(t),story=isStory(t);
+  if(!validTiming(t))throw new Error('请先核对时长。');
   if(!t.text.trim()||t.review&&!r)throw new Error('请检查主题及角色设定，重新编剧后再提交。');
   const body={...base(t),request_id:requestID(),cast_id:r?.cast_id||'',quality:t.quality,
     shutdown_after:caps.video==='autodl'&&t.shutdown};
@@ -846,14 +886,20 @@ function requestFor(t){
 }
 function askSubmit(t){
   const body=requestFor(t);
-  const count=isStory(t)?t.count-(t.source?.count||0):1;
   const msg=caps.video==='autodl'?
     '将使用 AutoDL，必要时自动启动实例，开机限价 '+caps.max_hourly+' 元/小时。'+
     (body.shutdown_after?'取回成片后会尝试关闭本工作台启动的实例。':'完成后会保持开机，请留意费用。'):
     '将使用已配置的 ComfyUI。算力和费用由该服务管理。';
-  const text=(isStory(t)?(body.auto_plan?'将先编剧，再合成。':t.source?'沿用前 '+t.source.count+' 段，重拍 '+count+' 段。':'按当前分镜合成。')+
-    timingTitle(lengths(t))+'。':'生成一条约 '+t.duration+' 秒的视频。')+msg;
-  confirmDialog('确认生成',text,'开始生成',()=>{close();return submit(t,body);});
+  let text='生成一条约 '+t.duration+' 秒的视频。';
+  if(isStory(t)){
+    const values=lengths(t),reuse=body.reuse_count,pending=values.slice(reuse);
+    text=body.auto_plan?'将先编剧，再合成。':'按当前分镜合成。';
+    if(reuse)text='沿用前 '+reuse+' 段。本次只重拍 '+pending.length+' 段，计划生成 '+
+      pending.reduce((a,b)=>a+b,0)+' 秒。合成后共约 '+totalSeconds(t)+' 秒。';
+    else text+=timingTitle(values)+'。';
+    if(body.long_story)text+='本稿已超过 '+standardCap()+' 秒，请留意生成时间和费用。';
+  }
+  confirmDialog('确认生成',text+msg,'开始生成',()=>{close();return submit(t,body);});
 }
 async function submit(t,body){
   if(t.jobId&&body.request_id!==t.jobId)return;
@@ -882,7 +928,7 @@ function hydrate(t,j){
   Object.assign(t,{mode:j.mode,refs:j.ref_images||[],cues:[...(j.cues||[])],text:j.outline||j.theme||j.themes?.[0]||'',
     ratio:j.aspect_ratio||'9:16',quality:j.quality||'standard',duration:j.duration_sec||j.plans?.[0]?.duration_sec||6,
     durations:segs?.length?segs.map(s=>s.duration_sec):[...(j.durations||[])],
-    count:segs?.length||j.count||4,seconds:segs?.[0]?.duration_sec||j.seconds||5,
+    count:segs?.length||j.count||4,seconds:segs?.[0]?.duration_sec||j.seconds||5,longStory:j.long_story===true,
     transition:j.transition||(j.continuity===false?'cut':'auto')});
 }
 function revise(t,count){
@@ -1271,7 +1317,9 @@ function guide(){
     button('打开编剧设置',openWriter,'outline','wand'),
     h('h3','','3　连接视频服务'),p('直连已有 ComfyUI，或指定 AutoDL 应用实例。改好 .env 后重启本地工作台。模板及自定义节点要求详见 README。'),
     h('pre','','本地或自管服务\nTSSL_COMFYUI_URL=http://127.0.0.1:8188\n\n或 AutoDL 应用实例\nTSSL_AUTODL_TOKEN\nTSSL_AUTODL_INSTANCE_UUID'),
-    h('h3','','4　选择时长'),p('单片可点快捷秒数，或用下拉框按秒选择。连续故事可统一设置，也可以分别修改每段时长。时间轴按选定秒数预估，成片定位按实际帧数计算。'),
+    h('h3','','4　选择时长'),p('单片可按秒选择。故事能统一设置，也可逐段修改。'+
+      (longCap()>standardCap()?'点「延至 '+longCap()+' 秒」只调整当前草稿上限，不会改写分镜。':'')+
+      '时间轴按选定秒数预估，成片定位按实际帧数计算。'),
     h('h3','','5　生成与取回'),p('单片可以跳过编剧。故事可先分镜再生成，也可以一键成片。成片在 final，原片在 outputs。断线后请打开作品记录核对原任务，避免重复计费。'),
     button('知道了',close,'strong'));
 }

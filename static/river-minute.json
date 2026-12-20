@@ -1,0 +1,72 @@
+{
+  "format": "tiansuluo.story.v1",
+  "story_title": "纸船漂流",
+  "outline": "雨停了，一只红纸船从芦苇边出发，沿青绿色的小溪向右漂过灰石拱桥。纸船回到阳光下以后，才有一片金黄的叶子落在它身旁，陪它顺流远去。",
+  "aspect_ratio": "9:16",
+  "ref_images": [],
+  "cast_id": "",
+  "cues": [
+    "纸船离开芦苇，第一次随水流向右漂。",
+    "沿溪靠近拱桥，收尾时全船仍在阳光里。",
+    "船头进入桥洞阴影，后半截船身仍有日光。",
+    "船身全部进入桥洞，水纹映在拱顶，靠近出口。",
+    "船尾也越过桥影，全部回到日光下。",
+    "只有最后一段，一片金黄的叶子落在船旁，与它并行远去。"
+  ],
+  "segments": [
+    {
+      "id": 1,
+      "duration_sec": 10,
+      "summary": "雨后，一只小红纸船从芦苇边启程。",
+      "opening": "溪流左侧的芦苇边停着一只红纸船。米白折角在朝右的船头，船尾挨着一根湿润的芦苇。",
+      "ending": "红纸船整个离开了芦苇，船头朝右，背景远处露出灰石拱桥的一角。",
+      "prompt": "subject_definitions:\nA single folded red paper boat with a small ivory fold on its right-facing bow.\n\nsummary:\n[reference generation] Create a 10-second cinematic video, 9:16. 雨后，一只小红纸船从芦苇边启程。\n\nretention_analysis:\nPreserve the same hull, paper folds, proportions and clean red paper texture. Keep the bow facing screen right, the stern left, the current moving right. One uninterrupted shot. No people, text or logos.\n\ndetailed_description:\n微缩实景摄影，清晨雨后的青绿色小溪，一座灰石单拱桥，细腻纸纤维，柔和自然光，真实水面反射。\n[Shot 1] 从接近水面的侧面特写开始，焦点从芦苇上的雨滴轻移到船头，随后与船平行向右跟拍。\nOpening composition: 溪流左侧的芦苇边停着一只红纸船。米白折角在朝右的船头，船尾挨着一根湿润的芦苇。\nAction: 一根湿芦苇缓缓弹开。微小的水波托起船头，纸船随缓流离开芦苇，船尾拖出两条细长的水纹。\nFinal composition: 红纸船整个离开了芦苇，船头朝右，背景远处露出灰石拱桥的一角。\n\noverall_soundscape:\n稀疏的雨滴从苇叶滑进溪里，近处传来微弱的流水声。\n\nnon_diegetic_music:\nNone, natural synchronous sound only.",
+      "cut": false
+    },
+    {
+      "id": 2,
+      "duration_sec": 10,
+      "summary": "石拱桥的倒影慢慢靠近船头。",
+      "opening": "红纸船整个离开了芦苇，船头朝右，背景远处露出灰石拱桥的一角。",
+      "ending": "朝右的船尖刚抵达桥影的左边缘，船身全部处于日光下，桥洞在右前方。",
+      "prompt": "subject_definitions:\nA single folded red paper boat with a small ivory fold on its right-facing bow.\n\nsummary:\n[reference generation] Create a 10-second cinematic video, 9:16. 石拱桥的倒影慢慢靠近船头。\n\nretention_analysis:\nPreserve the same hull, paper folds, proportions and clean red paper texture. Keep the bow facing screen right, the stern left, the current moving right. One uninterrupted shot. No people, text or logos.\n\ndetailed_description:\n微缩实景摄影，清晨雨后的青绿色小溪，一座灰石单拱桥，细腻纸纤维，柔和自然光，真实水面反射。\n[Shot 1] 沿原方向做平滑的侧向跟拍，视角略微升高，石桥的单个圆拱逐渐显露。\nOpening composition: 红纸船整个离开了芦苇，船头朝右，背景远处露出灰石拱桥的一角。\nAction: 红纸船沿溪流中央向前，岸边的碎石和青苔向左掠过。水上的灰色倒影被船头前方的细纹轻轻扭动。\nFinal composition: 朝右的船尖刚抵达桥影的左边缘，船身全部处于日光下，桥洞在右前方。\n\noverall_soundscape:\n柔和的水声里有两声遥远的晨鸟啼叫。\n\nnon_diegetic_music:\nNone, natural synchronous sound only.",
+      "cut": false
+    },
+    {
+      "id": 3,
+      "duration_sec": 10,
+      "summary": "一道明暗分界缓缓划过红纸船。",
+      "opening": "朝右的船尖刚抵达桥影的左边缘，船身全部处于日光下，桥洞在右前方。",
+      "ending": "红纸船前半截进入阴影，后半截仍被阳光照亮，船头始终朝右。",
+      "prompt": "subject_definitions:\nA single folded red paper boat with a small ivory fold on its right-facing bow.\n\nsummary:\n[reference generation] Create a 10-second cinematic video, 9:16. 一道明暗分界缓缓划过红纸船。\n\nretention_analysis:\nPreserve the same hull, paper folds, proportions and clean red paper texture. Keep the bow facing screen right, the stern left, the current moving right. One uninterrupted shot. No people, text or logos.\n\ndetailed_description:\n微缩实景摄影，清晨雨后的青绿色小溪，一座灰石单拱桥，细腻纸纤维，柔和自然光，真实水面反射。\n[Shot 1] 低机位侧面近景，平行跟随船身，保持画面右侧的米白折角清晰。\nOpening composition: 朝右的船尖刚抵达桥影的左边缘，船身全部处于日光下，桥洞在右前方。\nAction: 纸船朝右缓缓越过明暗分界。米白的船头折角先染上一层蓝灰色反光，桥下石壁上的水光开始显现。\nFinal composition: 红纸船前半截进入阴影，后半截仍被阳光照亮，船头始终朝右。\n\noverall_soundscape:\n远处的鸟鸣渐弱，流水声带上很浅的石壁回响。\n\nnon_diegetic_music:\nNone, natural synchronous sound only.",
+      "cut": false
+    },
+    {
+      "id": 4,
+      "duration_sec": 10,
+      "summary": "桥洞的石壁上泛起流动的银色水纹。",
+      "opening": "红纸船前半截进入阴影，后半截仍被阳光照亮，船头始终朝右。",
+      "ending": "整只船仍在桥影中，朝右的米白船尖挨着出口处一线暖阳，水纹倒映在灰石壁上。",
+      "prompt": "subject_definitions:\nA single folded red paper boat with a small ivory fold on its right-facing bow.\n\nsummary:\n[reference generation] Create a 10-second cinematic video, 9:16. 桥洞的石壁上泛起流动的银色水纹。\n\nretention_analysis:\nPreserve the same hull, paper folds, proportions and clean red paper texture. Keep the bow facing screen right, the stern left, the current moving right. One uninterrupted shot. No people, text or logos.\n\ndetailed_description:\n微缩实景摄影，清晨雨后的青绿色小溪，一座灰石单拱桥，细腻纸纤维，柔和自然光，真实水面反射。\n[Shot 1] 贴近水面穿行桥下，镜头略向上抬，保留前景的小船和后方的弧形石壁。\nOpening composition: 红纸船前半截进入阴影，后半截仍被阳光照亮，船头始终朝右。\nAction: 船尾进入阴影，整只红纸船继续向右。水面反光沿着潮湿的石块起伏，洞口的明亮水面在右方逐渐扩大。\nFinal composition: 整只船仍在桥影中，朝右的米白船尖挨着出口处一线暖阳，水纹倒映在灰石壁上。\n\noverall_soundscape:\n桥下的流水回声饱满清晰，偶尔有水滴落下。\n\nnon_diegetic_music:\nNone, natural synchronous sound only.",
+      "cut": false
+    },
+    {
+      "id": 5,
+      "duration_sec": 10,
+      "summary": "纸船穿出桥洞，船头的折角又亮了起来。",
+      "opening": "整只船仍在桥影中，朝右的米白船尖挨着出口处一线暖阳，水纹倒映在灰石壁上。",
+      "ending": "红纸船已完全回到阳光下，船头朝右，石桥留在左后方，船边是空旷的清澈溪水。",
+      "prompt": "subject_definitions:\nA single folded red paper boat with a small ivory fold on its right-facing bow.\n\nsummary:\n[reference generation] Create a 10-second cinematic video, 9:16. 纸船穿出桥洞，船头的折角又亮了起来。\n\nretention_analysis:\nPreserve the same hull, paper folds, proportions and clean red paper texture. Keep the bow facing screen right, the stern left, the current moving right. One uninterrupted shot. No people, text or logos.\n\ndetailed_description:\n微缩实景摄影，清晨雨后的青绿色小溪，一座灰石单拱桥，细腻纸纤维，柔和自然光，真实水面反射。\n[Shot 1] 沿同一水道向右跟随，不越轴，曝光随日光渐亮。镜头慢慢拉开，露出开阔的溪面。\nOpening composition: 整只船仍在桥影中，朝右的米白船尖挨着出口处一线暖阳，水纹倒映在灰石壁上。\nAction: 船尖先进入阳光，温暖的亮面向船尾移动。船身稳定地顺流前行，灰石拱桥往画面左后方退去。\nFinal composition: 红纸船已完全回到阳光下，船头朝右，石桥留在左后方，船边是空旷的清澈溪水。\n\noverall_soundscape:\n石壁的回声淡去，开阔水面上传来微风和轻细的溪水声。\n\nnon_diegetic_music:\nNone, natural synchronous sound only.",
+      "cut": false
+    },
+    {
+      "id": 6,
+      "duration_sec": 10,
+      "summary": "一片金黄的叶子落在水上，成了红纸船的伙伴。",
+      "opening": "红纸船已完全回到阳光下，船头朝右，石桥留在左后方，船边是空旷的清澈溪水。",
+      "ending": "远景里，一只红纸船和一片金黄的叶子并排向右远去，细小的尾纹在阳光里散开。",
+      "prompt": "subject_definitions:\nA single folded red paper boat with a small ivory fold on its right-facing bow.\n\nsummary:\n[reference generation] Create a 10-second cinematic video, 9:16. 一片金黄的叶子落在水上，成了红纸船的伙伴。\n\nretention_analysis:\nPreserve the same hull, paper folds, proportions and clean red paper texture. Keep the bow facing screen right, the stern left, the current moving right. One uninterrupted shot. No people, text or logos.\n\ndetailed_description:\n微缩实景摄影，清晨雨后的青绿色小溪，一座灰石单拱桥，细腻纸纤维，柔和自然光，真实水面反射。\n[Shot 1] 延续同一侧的跟拍，稍稍抬高取景，最后缓缓拉远，留出右方的水面。\nOpening composition: 红纸船已完全回到阳光下，船头朝右，石桥留在左后方，船边是空旷的清澈溪水。\nAction: 一片金黄的小叶从画面上方旋转着飘下，落在靠近镜头一侧的水面，激起一圈小涟漪。水流把叶子带到红纸船身旁。叶子与船之间留一条细窄水缝，二者一起向右漂。\nFinal composition: 远景里，一只红纸船和一片金黄的叶子并排向右远去，细小的尾纹在阳光里散开。\n\noverall_soundscape:\n叶面轻触水面发出细小的啪嗒声，随后只余溪流和远处的鸟鸣。\n\nnon_diegetic_music:\nNone, natural synchronous sound only.",
+      "cut": false
+    }
+  ]
+}

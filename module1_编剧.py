@@ -6,6 +6,7 @@ from pathlib import Path
 
 import cast
 import config
+import story_timing
 import writer
 
 
@@ -155,7 +156,7 @@ def _finished_segments(text):
     return n
 
 
-def shot_lengths(count, seconds, durations=None):
+def shot_lengths(count, seconds, durations=None, *, long_story=False):
     """A timing plan is authoritative for the writer, rendering and billing preflight."""
     if type(count) is not int or not config.STORY_SEGMENT_MIN <= count <= config.STORY_SEGMENT_MAX:
         raise ValueError("故事需要 2–6 段")
@@ -168,8 +169,7 @@ def shot_lengths(count, seconds, durations=None):
     for index, duration in enumerate(values, 1):
         if type(duration) is not int or not low <= duration <= high:
             raise ValueError(f"第 {index} 段时长必须为 {low}–{high} 整秒")
-    if sum(values) > config.STORY_TOTAL_DURATION_MAX:
-        raise ValueError(f"故事共 {sum(values)} 秒，超过 {config.STORY_TOTAL_DURATION_MAX} 秒上限")
+    story_timing.check_total(sum(values), long_story=long_story)
     return values
 
 
@@ -279,13 +279,13 @@ def generate_script(theme, ref_image_count=0, *, kinds=None, instance_uuid=None,
 
 def generate_story_segments(outline, ref_image_count=0, *, kinds=None, instance_uuid=None,
                             entries=None, count=3, seconds=6, ratio="9:16", cues=None, progress=None,
-                            durations=None):
+                            durations=None, long_story=False):
     if entries is None:
         entries = cast.for_count(ref_image_count, kinds)
-    shot_lengths(count, seconds, durations)
+    shot_lengths(count, seconds, durations, long_story=long_story)
     cues = timeline_cues(cues, count)
     result = _draft(outline, entries, count, seconds, ratio, instance_uuid, cues, progress, durations)
-    validate_segments(result["segments"])
+    validate_segments(result["segments"], long_story=long_story)
     return result
 
 
@@ -304,7 +304,7 @@ def save_script(script, path=None):
     return str(path)
 
 
-def validate_segments(segments):
+def validate_segments(segments, *, long_story=False):
     if not isinstance(segments, list) or not config.STORY_SEGMENT_MIN <= len(segments) <= config.STORY_SEGMENT_MAX:
         raise ValueError("故事需要 2–6 段")
     values = []
@@ -314,7 +314,7 @@ def validate_segments(segments):
         duration = seg.get("duration_sec")
         values.append(duration)
         check_duration_header(seg["prompt"], duration, f"第 {i} 段")
-    shot_lengths(len(values), None, values)
+    shot_lengths(len(values), None, values, long_story=long_story)
 
 
 def check_duration_header(script, seconds, label="单片"):

@@ -94,6 +94,7 @@ const tick=setInterval(()=>{
 
 def run(case, browser, width, snapshot=None, playback=None, board=None):
     calls, results, unexpected, visits = [], [], [], []
+    intercepted = []
     finished = threading.Event()
     if playback:
         job = s._jobs[playback]
@@ -144,6 +145,9 @@ def run(case, browser, width, snapshot=None, playback=None, board=None):
             if path in ("/", "/api/capabilities", "/api/characters", "/api/writer/setup",
                         "/api/instance/status") or path.startswith("/static/"):
                 r = case.api.get(path)
+                if board and path == "/api/capabilities":
+                    # Expose the confirmation dialog. The handler below never forwards a render.
+                    return self.reply(json.dumps(dict(r.json(), video="direct")).encode(), "application/json")
                 return self.reply(r.content, r.headers["content-type"], r.status_code)
             self.send_error(404)
 
@@ -162,6 +166,9 @@ def run(case, browser, width, snapshot=None, playback=None, board=None):
                 calls.append(json.loads(data))
                 r = case.api.post(self.path, json=calls[-1])
                 return self.reply(r.content, "application/json", r.status_code)
+            if board and self.path == "/api/story/generate":
+                intercepted.append(json.loads(data))
+                return self.reply(b'{"detail":"offline test"}', "application/json", 400)
             if self.path != "/api/prompt/preview":
                 unexpected.append(self.path)
                 return self.send_error(403)
@@ -215,10 +222,16 @@ def run(case, browser, width, snapshot=None, playback=None, board=None):
     case.assertFalse(unexpected)
     case.assertEqual(list(s._jobs), [playback] if playback else [])
     if board:
-        case.assertEqual(len(calls), 4)
+        case.assertEqual(len(calls), 5)
         case.assertEqual(calls[0]["ref_images"], [])
         case.assertEqual(calls[2], calls[3])
-        print("PASS", width, "px", "starter, story import, editing, preview and export")
+        case.assertEqual(len(intercepted), 1)
+        req = intercepted[0]
+        case.assertTrue(req["long_story"])
+        case.assertFalse(req["auto_plan"])
+        case.assertEqual(req["segments"], calls[4]["segments"])
+        case.assertEqual([seg["duration_sec"] for seg in req["segments"]], [10]*6)
+        print("PASS", width, "px", "story import, editing, export and explicit one-minute submission (blocked)")
         return
     if not snapshot and not playback:
         case.assertEqual(len(calls), 2)

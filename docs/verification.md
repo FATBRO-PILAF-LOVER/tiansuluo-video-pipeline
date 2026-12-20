@@ -18,7 +18,7 @@ python -m unittest discover -s tests -t . -v
 python -m tests.ui_smoke --preview-dir .local/smoke --playback --storyboard
 ```
 
-`--storyboard` 检查示例分镜、导入及导出、更新动作、跨段同步和刷新后还原。测试分别在 390 和 1280 像素宽的窗口里运行，不使用日常浏览器的个人配置。
+`--storyboard` 检查示例分镜、导入及导出、更新动作、跨段同步和刷新后还原。它还核对一分钟分镜的确认框和提交内容。独立测试服务器会拦截表单并返回测试错误，验证草稿仍在。测试分别在 390 和 1280 像素宽的窗口里运行，不使用日常浏览器的个人配置。
 
 ## 命令行
 
@@ -28,8 +28,10 @@ python -m tests.ui_smoke --preview-dir .local/smoke --playback --storyboard
 python main.py "小圆跟着萤火虫回家" --character 小圆
 python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --seconds 5 --write-only
 python main.py "小圆看红纸船过桥" --character 小圆 --story 3 --durations 5,12,7 --write-only
+python main.py "小圆观察叶尖的雨滴" --character 小圆 --story 6 --durations 8,10,12,8,12,10 --long-story --write-only
 python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --cue 3 "萤火虫进门后灯才亮" --cue 4 "小圆轻跳一次后站稳" --write-only
 python main.py --board static/river-story.json
+python main.py --board static/river-minute.json
 ```
 
 段号从 1 开始。每个 `--cue` 指定一段，最多 160 字，未指定的段落交给编剧。使用 `--board` 可单独核对分镜文件。示例《纸船过桥》不引用私人素材，仅需启动本机工作台。文件应为不超过 1 MB 的 UTF-8 JSON。
@@ -42,6 +44,7 @@ python main.py --board static/river-story.json
 python main.py "小圆歪头看蝴蝶" --character 小圆 --seconds 6 --generate --raw
 python main.py "小圆跟着萤火虫回家" --character 小圆 --story 4 --seconds 5 --generate
 python main.py --board static/river-story.json --generate
+python main.py --board static/river-minute.json --long-story --generate
 ```
 
 按分镜生成会跳过编剧，沿用文件中每段的实际提示词、时长、切镜和角色引用。其余转场采用自动模式。请先核对分镜与服务配置。更换脚本或素材后需要重新核对。
@@ -103,7 +106,18 @@ python main.py --board static/river-story.json --generate
 - 单片使用 `duration_sec`。命令行用 `--seconds 15` 指定 15 秒。
 - 连续故事的 `count` 是段数。`seconds` 表示统一秒数。传入 `durations` 时，每段采用数组中相同位置的整数秒数，且数组长度须与段数相同。命令行可用 `--story 3 --durations 5,12,7`，请勿同时使用 `--seconds`。
 - 按已有分镜生成时，每段的 `duration_sec` 决定该段时长。若另传 `durations` 也须与之相符。工作台标准提示词头中的秒数须一致。自定义叙述里的时间点保留原文。
-- `GET /api/capabilities` 返回 `max_seconds`、`min_story_seconds`、`max_story_seconds` 与 `story_limit`。H3 在连接到服务后才可读取节点实际范围。节点允许输入某个值并不保证对应机器有足够显存。
+- 默认计划时长最多 48 秒。超过 48 秒的草稿、编剧或生成请求须显式传入 JSON 布尔值 `"long_story": true`，总长仍不得超过 60 秒。命令行使用 `--long-story`。已提交任务的续接按原编号和原设置进行。
+- `POST /api/story/review` 只核对分镜，允许预览最长 60 秒的文件。分镜格式仍为 `tiansuluo.story.v1`，文件内不允许写入 `long_story`。对这样的长分镜再次提交时，需在本次请求中启用长故事。
+- `GET /api/capabilities` 返回 `max_seconds`、`min_story_seconds`、`max_story_seconds`、`story_limit` 和 `long_story_limit`。延长后的上限也受最多 6 段及工作流单段上限约束。H3 在连接到服务后才可读取节点实际范围。节点允许输入某个值并不保证对应机器有足够显存。
+
+## rc.7 本机验收
+
+- 在同一台 Windows 电脑上，将旧版四段 H3 原片分别交给 rc.6 和 rc.7 拼接，两份输出和原成片逐字节一致。六段各 8 秒的测试素材在两版的输出也一致。用相同输入比对了 7 组编剧请求、2,349 组 H3 工作流和 432 组 Wan 工作流，结果相同。工作流比对在本机完成。
+- 本机 Qwen 生成六段剧情，逐段为 8、10、12、8、12、10 秒。角色描述进入各段提示词，后一段开场接前一段收尾。剧情和物理细节仍需审稿。
+- 模拟视频服务返回不同颜色与音高的分段文件。实际执行下载逻辑、FFmpeg 解码、拼接和范围读取。两组标称 60 秒的素材均输出 1,440 帧，576 × 1024，24 fps，含音轨。模拟第五段轮询超时后重载任务，续接同一编号，六段共提交六次。另用帧数存在偏差的素材检查定位，总计 1,433 帧，实际约 59.708 秒。
+- 在隔离的 Edge 中选择角色、设置六段各 10 秒并确认，编剧开始后关闭测试页面。本机服务保持运行，Qwen 完成一次编剧，模拟服务返回六段。清空内存中的任务列表并读回磁盘记录，重新打开同一浏览器配置，六个章节和原片切换通过。电脑睡眠或本地服务进程被关闭时，不能保证在本机继续执行。
+- 在另一轮测试中让编剧等待 70 秒并在中途刷新，页面保持查询同一个任务。切换播放后，整片和六段原片的完整下载与每个文件的首、中、尾范围读取都与本机文件一致。重拍第六段只提交一次，前五段沿用原片。
+- 本轮未在付费 GPU 上验证一分钟实拍。无法据此推断真实画面连续性、显存峰值、耗时或最终费用。
 
 ## rc.6 验收
 

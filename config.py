@@ -5,6 +5,8 @@
 
 import os
 
+import story_timing
+
 # ============ 加载 .env（本机私密配置，不硬编码、不入库）============
 # 项目根目录的 .env 存放个人密钥（AutoDL token 等）。
 # .env 已被 .gitignore 忽略，开源时只提供 .env.example 模板。
@@ -97,8 +99,8 @@ RESOLUTION = "768p"      # H3 开源权重最高 768p
 STORY_SEGMENT_MIN = 2        # 故事最少拆段数（LLM 决定段数，此为下限）
 STORY_SEGMENT_MAX = 6        # 故事最多拆段数（防 LLM 拆出几十段烧钱）
 STORY_SEGMENT_DURATION_MIN = 4   # 单段最短秒数（故事模式）
-STORY_SEGMENT_DURATION_MAX = min(TOTAL_DURATION_MAX, 48)  # 受视频服务与故事总时长共同限制
-STORY_TOTAL_DURATION_MAX = 48    # 故事成片总时长上限（秒），超出则提醒/截断
+STORY_TOTAL_DURATION_MAX = story_timing.DEFAULT_LIMIT  # 保留原有默认上限
+STORY_SEGMENT_DURATION_MAX = min(TOTAL_DURATION_MAX, STORY_TOTAL_DURATION_MAX)  # 延长总时长时保持单段上限
 
 # 轮询间隔
 POLL_INTERVAL_SEC = 5
