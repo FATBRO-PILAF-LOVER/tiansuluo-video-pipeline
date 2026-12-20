@@ -26,7 +26,7 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool, StrictInt
+from pydantic import BaseModel, Field, StrictBool, StrictInt, SecretStr
 
 import config
 import cast
@@ -43,6 +43,7 @@ import module1_编剧 as m1
 import module2_提示词转换 as m2
 import module3_生成 as m3
 import module4_拼接 as module4
+import hosted_h3 as hosted
 import character_lib as clib
 
 @asynccontextmanager
@@ -56,7 +57,7 @@ async def lifespan(app):
         watchdog.stop()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.7", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -257,6 +258,9 @@ class Inputs(BaseModel):
 
 
 class VideoRequest(Inputs):
+    video_backend: Literal["classic", "hosted", "hosted_s3"] = "classic"
+    # Temporary reference links are only passed to this worker, never serialized.
+    hosted_urls: list[SecretStr] = Field(default_factory=list, exclude=True, max_length=9)
     request_id: str = Field(default="", pattern="^[a-f0-9]{32}$|^$")
     ref_audios: list = Field(default_factory=list)
     cast_id: str = ""
@@ -571,7 +575,7 @@ def _error(exc):
 
 @app.get("/api/capabilities")
 def capabilities():
-    return {"version": app.version, "writer": writer.status(),
+    return {"version": app.version, "writer": writer.status(), "hosted": hosted.capabilities(),
             "video": "direct" if config.COMFYUI_BASE_URL else ("autodl" if ac.TOKEN else "unconfigured"),
             "max_seconds": config.TOTAL_DURATION_MAX,
             "min_story_seconds": config.STORY_SEGMENT_DURATION_MIN,
@@ -583,6 +587,18 @@ def capabilities():
             "profile": profiles.selected(), "motion": profiles.selected() == "h3",
             "writer_setup": _installer.snapshot(),
             "frame": m3.frame_available(0), "max_hourly": ac.max_hourly() if ac.TOKEN and not config.COMFYUI_BASE_URL else None}
+
+
+@app.post("/api/hosted/reload")
+def reload_hosted():
+    with _jobs_lock:
+        if any(_is_hosted(job) and job["status"] not in {"done", "failed", "paused", "unknown"}
+               for job in _jobs.values()):
+            raise HTTPException(409, "托管任务进行中，请完成或暂停后再读取配置")
+        try:
+            return hosted.reload_settings()
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 @app.get("/api/writer/setup")
@@ -810,12 +826,20 @@ def _links(req, selected=None):
     if not isinstance(req, StoryGenerateRequest):
         return []
     mode = selected or req.transition
+    if req.video_backend != "classic":
+        slots = 7 if req.quality == "high" else 9
+        can_frame = req.video_backend == "hosted_s3" and sum(bool(r.get("image")) for r in req.ref_images) < slots
+        if mode == "motion":
+            raise ValueError("托管 API 不支持实例的运动与声音缓存")
+        if mode == "frame" and not can_frame and req.continuity:
+            raise ValueError("强制尾帧需要私有存储自动传图，并预留一个图槽")
+        mode = "frame" if mode != "cut" and can_frame else "cut"
     # A new revision does not assume that the old instance or its latent files still exist.
     links = []
     for i, seg in enumerate([{}] * req.count if req.auto_plan else req.segments):
         if not i or not req.continuity or seg.get("cut") is True or i < req.reuse_count:
             links.append("cut")
-        elif i == req.reuse_count and mode != "cut":
+        elif i == req.reuse_count and mode != "cut" and req.video_backend == "classic":
             links.append("frame" if m3.frame_available(sum(bool(r.get("image")) for r in req.ref_images))
                          else "cut")
         else:
@@ -829,6 +853,9 @@ def _check_inputs(req):
     entries, paths = cast.prepare(req.ref_images)
     if req.cast_id and cast.fingerprint(entries) != req.cast_id:
         raise ValueError("角色描述或参考图已更新，请用当前资料重新编剧后生成")
+    if req.video_backend != "classic":
+        _links(req)
+        return entries, paths
     limit = m3.image_limit()
     if len(paths) > limit:
         raise ValueError(f"当前工作流最多 {limit} 张参考图")
@@ -905,7 +932,8 @@ def _restore_jobs():
                 if job.get("prompt_id") or (_has_new_clips(job) and not job.get("submitting")):
                     job.update(status="paused", message="服务已重启，可继续取回原任务")
                 elif job.get("submitting"):
-                    job.update(status="unknown", message="提交结果未确认，请核对原实例队列和历史")
+                    history = "AutoDL 托管调用日志" if _is_hosted(job) else "原实例队列和历史"
+                    job.update(status="unknown", message="提交结果未确认，请核对" + history)
                 else:
                     job.update(status="failed", message="本地服务曾中断，请核对已完成分段及计费状态")
             _jobs[job_id] = job
@@ -913,12 +941,19 @@ def _restore_jobs():
             print(f"[恢复] 记录无法读取，请核对 {path.name}")
 
 
-def _launch(job_id):
-    watchdog.job_started()
+def _is_hosted(job):
+    return job.get("request", {}).get("video_backend", "classic") != "classic"
+
+
+def _launch(job_id, urls=()):
+    managed = not _is_hosted(_jobs[job_id])
+    if managed:
+        watchdog.job_started()
     try:
-        threading.Thread(target=_worker, args=(job_id,), daemon=True).start()
+        threading.Thread(target=_worker, args=(job_id, urls), daemon=True).start()
     except Exception:
-        watchdog.job_finished()
+        if managed:
+            watchdog.job_finished()
         job = _jobs[job_id]
         status = "unknown" if job.get("submitting") else (
             "paused" if job.get("prompt_id") or _has_new_clips(job) else "failed")
@@ -976,9 +1011,14 @@ def _enqueue(req, story):
                 if req.durations and req.durations != [seg["duration_sec"] for seg in req.segments]:
                     raise ValueError("逐段时长与分镜不一致，未提交")
                 previous_paths, previous_clips = _reusable(req, entries)
-            template = m3.load_workflow_template()
-            m3.validate_template(template, len(paths), "frame" in _links(req))
-            profile_hash = profiles.signature(template, m3._bindings())
+            quote = None
+            urls = tuple(v.get_secret_value() for v in req.hosted_urls)
+            if req.video_backend == "classic":
+                if urls:
+                    raise ValueError("实例模式不接收托管链接")
+                template = m3.load_workflow_template()
+                m3.validate_template(template, len(paths), "frame" in _links(req))
+                profile_hash = profiles.signature(template, m3._bindings())
             if story:
                 for seg in req.segments:
                     cast.bind(seg["prompt"], entries, req.outline)
@@ -991,13 +1031,22 @@ def _enqueue(req, story):
                 if req.script.strip():
                     m1.check_duration_header(req.script, req.duration_sec)
                     cast.bind(req.script, entries, req.theme)
-            if not config.COMFYUI_BASE_URL and not ac.TOKEN:
+            if req.video_backend != "classic":
+                if story:
+                    durations = (m1.shot_lengths(req.count, req.seconds, req.durations, long_story=req.long_story)
+                                 if req.auto_plan else [x["duration_sec"] for x in req.segments[req.reuse_count:]])
+                else:
+                    durations = [req.duration_sec] * len(themes)
+                quote = hosted.quote(req, durations, len(paths))
+                hosted.validate_links(urls, len(paths) if req.video_backend == "hosted" else 0)
+                profile_hash = quote["workflow"]
+            elif not config.COMFYUI_BASE_URL and not ac.TOKEN:
                 raise ValueError("请先设置 TSSL_COMFYUI_URL 或 AutoDL 凭据，再提交视频")
             will_write = req.auto_plan if story else not req.script.strip()
             if will_write and _installer.busy():
                 raise ValueError("本机编剧正在安装，未启动算力。请等安装完成后再试。")
             if will_write and (not writer.status()["configured"] or
-                               (config.COMFYUI_BASE_URL and writer.provider() == "autodl")):
+                               ((config.COMFYUI_BASE_URL or quote) and writer.provider() == "autodl")):
                 raise ValueError("请配置本机编剧或独立编剧接口，单段可用原文直接生成")
         except (ValueError, FileNotFoundError) as e:
             raise HTTPException(400, str(e)) from e
@@ -1009,38 +1058,96 @@ def _enqueue(req, story):
         _save(job_id, status="queued", request=body, mode="story" if story else "single", display_title=title,
               total=len(themes), themes=themes, started_at=time.time(), message="已排队",
               cast=entries, plans=[], seed=secrets.randbits(48), clips=previous_clips,
-              workflow=profiles.selected(), workflow_id=profile_hash,
+              workflow="hosted" if quote else profiles.selected(), workflow_id=profile_hash, hosted_quote=quote,
               subs=subs, segment_paths=previous_paths, prompt_ids=[],
               prompt_id=None, output_path=None)
-        _launch(job_id)
+        _launch(job_id, urls)
     return {"job_id": job_id, "status": "queued", "total": len(themes)}
 
 
 @app.post("/api/story/generate")
 def story_generate(req: StoryGenerateRequest):
+    if req.video_backend != "classic":
+        raise HTTPException(400, "请使用托管故事接口")
     return _enqueue(req, True)
 
 
 @app.post("/api/generate")
 def generate(req: GenerateRequest):
+    if req.video_backend != "classic":
+        raise HTTPException(400, "请使用托管生成接口")
     return _enqueue(req, False)
 
 
+@app.post("/api/hosted/generate")
+def hosted_generate(req: GenerateRequest):
+    if req.video_backend == "classic" or req.themes:
+        raise HTTPException(400, "请指定托管模式和单条主题")
+    return _enqueue(req, False)
+
+
+@app.post("/api/hosted/story/generate")
+def hosted_story_generate(req: StoryGenerateRequest):
+    if req.video_backend == "classic":
+        raise HTTPException(400, "请指定托管模式")
+    if "transition" not in req.model_fields_set:
+        req.transition = "auto"
+    return _enqueue(req, True)
+
+
+class Recovery(BaseModel):
+    task_id: str = Field(default="", pattern=r"^[a-zA-Z0-9_-]{8,128}$|^$")
+    hosted_urls: list[SecretStr] = Field(default_factory=list, max_length=9)
+    retrieve_only: bool = False
+
+
 @app.post("/api/generate/{job_id}/resume")
-def resume(job_id: str):
+def resume(job_id: str, recovery: Recovery | None = None):
+    recovery = recovery or Recovery()
+    urls = tuple(v.get_secret_value() for v in recovery.hosted_urls)
     with watchdog._lock, _jobs_lock:
         job = _jobs.get(job_id)
-        if not job or (job["status"] != "paused" and not
-                       (job["status"] == "unknown" and job.get("client_id"))):
+        if job and _is_hosted(job):
+            if job["status"] not in ("paused", "unknown"):
+                raise HTTPException(409, "托管任务正在处理或已结束")
+            if (job["status"] == "unknown") != bool(recovery.task_id):
+                raise HTTPException(409, "请仅在回执不明时提供原托管任务编号")
+            if recovery.retrieve_only and (urls or not (job.get("prompt_id") or recovery.task_id)):
+                raise HTTPException(409, "仅取回需要原任务编号，无需提供图片链接")
+            if recovery.task_id and any(recovery.task_id in x.get("prompt_ids", [])
+                                        for x in _jobs.values() if _is_hosted(x)):
+                raise HTTPException(409, "此编号已经绑定过，请核对调用日志")
+            if not recovery.task_id:
+                _save(job_id, status="queued", retrieve_only=recovery.retrieve_only, message="正在恢复托管任务")
+                _launch(job_id, urls)
+                return {"job_id": job_id}
+        elif urls or recovery.task_id or recovery.retrieve_only:
+            raise HTTPException(409, "实例任务不接收托管编号或链接")
+        elif not job or (job["status"] != "paused" and not
+                         (job["status"] == "unknown" and job.get("client_id"))):
             raise HTTPException(409, "任务不可恢复或已在处理中")
-        _save(job_id, status="queued", released=False, message="正在恢复原任务")
-        _launch(job_id)
+        else:
+            _save(job_id, status="queued", released=False, message="正在恢复原任务")
+            _launch(job_id)
+            return {"job_id": job_id}
+    # Validate before binding; never query the network under the watchdog lock.
+    try:
+        hosted.query(recovery.task_id)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(409, "托管编号核对失败，请确认账号和任务编号") from exc
+    with _jobs_lock:
+        if job["status"] != "unknown" or any(recovery.task_id in x.get("prompt_ids", [])
+                                              for x in _jobs.values() if _is_hosted(x)):
+            raise HTTPException(409, "任务已变化，请刷新")
+        _save(job_id, status="queued", submitting=False, prompt_id=recovery.task_id, retrieve_only=recovery.retrieve_only,
+              prompt_ids=job["prompt_ids"]+[recovery.task_id], message="正在取回已核对的托管任务")
+        _launch(job_id, urls)
     return {"job_id": job_id}
 
 
 def _can_restart(job):
     """No cloud prompt has ever been attempted. Submitted jobs use the read-only recovery path."""
-    return (job.get("status") == "failed" and job.get("failure_stage") in (None, "booting")
+    return (not _is_hosted(job) and job.get("status") == "failed" and job.get("failure_stage") in (None, "booting")
             and bool(job.get("plans")) and not job.get("instance_uuid")
             and job.get("startup_confirmed") is not False
             and not _has_new_clips(job)
@@ -1076,17 +1183,20 @@ def release(job_id: str):
     """确认已在远端核对后，解除这一任务的关机保护。保留历史记录。"""
     with watchdog._lock, _jobs_lock:
         job = _jobs.get(job_id)
-        if not job or job["status"] not in ("paused", "unknown"):
+        if not job or _is_hosted(job) or job["status"] not in ("paused", "unknown"):
             raise HTTPException(409, "仅可解除已暂停或未确认的任务")
         _save(job_id, released=True)
         watchdog.beat()
     return {"job_id": job_id, "released": True}
 
 
-def _worker(job_id):
+def _worker(job_id, urls=()):
     job = _jobs[job_id]
     try:
-        _pipeline(job_id, job)
+        if _is_hosted(job):
+            _hosted_pipeline(job_id, job, urls)
+        else:
+            _pipeline(job_id, job)
     except Exception as e:
         if isinstance(e, m3.SubmissionUnknown) or (job.get("submitting") and not isinstance(e, m3.GenerationFailed)):
             status = "unknown"
@@ -1098,9 +1208,10 @@ def _worker(job_id):
         _record_outcome(job_id, status=status, message=_error(e), failure_stage=job["status"],
                         released=(len(job["segment_paths"]) == job["total"]))
     finally:
-        watchdog.job_finished()
-        if job["status"] in ("done", "failed") and job["request"].get("shutdown_after"):
-            _shutdown_after(job_id, job)
+        if not _is_hosted(job):
+            watchdog.job_finished()
+            if job["status"] in ("done", "failed") and job["request"].get("shutdown_after"):
+                _shutdown_after(job_id, job)
 
 
 def _shutdown_after(job_id, job):
@@ -1183,6 +1294,73 @@ def _resume_url(uid, job):
 
 def _url_hash(url):
     return hashlib.sha256(url.rstrip("/").encode()).hexdigest()
+
+
+def _hosted_pipeline(job_id, job, urls):
+    """One durable receipt per segment. All instance and native ComfyUI calls stay separate."""
+    story = job["mode"] == "story"
+    req = (StoryGenerateRequest if story else GenerateRequest)(**job["request"])
+    paths, entries, total = list(job["segment_paths"]), job["cast"], job["total"]
+    plan = job["hosted_quote"]
+    if not job.get("plans"):
+        if (req.auto_plan if story else not req.script.strip()) and writer.provider() == "autodl":
+            raise ValueError("托管生成请使用本机或独立编剧")
+        _make_plans(job_id, job, req, entries)
+    if story and not job.get("links"):
+        _save(job_id, links=_links(req))
+    media = None
+    keys = []
+    checked = False
+    for i in range(len(paths), total):
+        pid = job.get("prompt_id")
+        path = str(Path(config.OUTPUTS_DIR) / f"{job_id}_seg{i+1:02d}.mp4")
+        if not pid:
+            if job.get("retrieve_only"):
+                _save(job_id, status="paused", message=f"已取回原片。尚有 {total-i} 段未提交，确认续拍后才会继续计费。")
+                return
+            if job.get("submitting"):
+                raise m3.SubmissionUnknown("请先核对托管调用日志，不会重发")
+            if not checked:
+                current, local = _check_inputs(req)
+                if current != entries:
+                    raise ValueError("角色或参考图已变更，未提交新分段")
+                lengths = [p["duration_sec"] for p in job["plans"][getattr(req, "reuse_count", 0):]]
+                if hosted.quote(req, lengths, len(local)) != plan:
+                    raise ValueError("工作流、时长或估价发生变化，未提交新分段")
+                for k in range(i, total):
+                    hosted.check_prompt(_hosted_script(job, k, len(local)), plan["workflow"])
+                if req.video_backend == "hosted_s3":
+                    _save(job_id, status="uploading", message="正在向自有私有存储暂存参考图")
+                    media = hosted.PrivateMedia()
+                    hashes = [e["sha256"] for e in entries if e["picture"]]
+                    keys = [media.stage(f, digest) for f, digest in zip(local, hashes, strict=True)]
+                else:
+                    hosted.validate_links(urls, len(local))
+                checked = True
+            images = [media.link(k) for k in keys] if media else list(urls)
+            script = _hosted_script(job, i, len(images))
+            if story and job["links"][i] == "frame":
+                _save(job_id, status="uploading", message=f"正在准备第 {i} 段尾帧参考")
+                images.append(media.link(media.stage(module4.end_frame(paths[-1]))))
+            body = hosted.payload(plan, script, job["plans"][i]["duration_sec"], images, job["seed"]+i)
+            _save(job_id, status="generating", submitting=True, current_prompt=script,
+                  message=f"正在提交托管任务 · 第 {i+1}/{total} 段")
+            pid = hosted.submit(plan["workflow"], body)
+            _save(job_id, observed=True, prompt_id=pid, prompt_ids=job["prompt_ids"]+[pid], submitting=False)
+        def progress(label):
+            with _jobs_lock:
+                job["message"] = f"托管{label} · 第 {i+1}/{total} 段"
+        _save(job_id, status="generating", message=f"正在查询托管任务 · 第 {i+1}/{total} 段")
+        hosted.retrieve(pid, path, progress)
+        _store_clip(job_id, job, i, pid, path, paths)
+    _finish_video(job_id, job, req, paths)
+
+
+def _hosted_script(job, i, image_count):
+    script = job["plans"][i]["script"]
+    if job["mode"] == "story" and job["links"][i] == "frame":
+        return m1.attach_start_frame(script, image_count+1)
+    return script
 
 
 def _pipeline(job_id, job):
@@ -1279,13 +1457,22 @@ def _pipeline(job_id, job):
                   submitting=False, recovered=job.get("recovered", []) + recovered)
         _save(job_id, status="generating", message=f"GPU 生成与下载 · 第 {i+1}/{total} 段")
         client.resume_one(pid, path)
-        clip = module4.inspect_clip(path)
-        paths.append(path)
-        subs = list(job["subs"])
-        subs[i] = dict(subs[i], status="done", message="完成", output_path=path)
-        clip.update(prompt_id=pid, prompt=job.get("current_prompt", ""))
-        _save(job_id, segment_paths=list(paths), subs=subs, prompt_id=None,
-              clips=job.get("clips", []) + [clip])
+        _store_clip(job_id, job, i, pid, path, paths)
+    _finish_video(job_id, job, req, paths)
+
+
+def _store_clip(job_id, job, i, pid, path, paths):
+    clip = module4.inspect_clip(path)
+    paths.append(path)
+    subs = list(job["subs"])
+    subs[i] = dict(subs[i], status="done", message="完成", output_path=path)
+    clip.update(prompt_id=pid, prompt=job.get("current_prompt", ""))
+    _save(job_id, segment_paths=list(paths), subs=subs, prompt_id=None,
+          clips=job.get("clips", []) + [clip])
+
+
+def _finish_video(job_id, job, req, paths):
+    story, total = job["mode"] == "story", job["total"]
     output = paths[-1]
     if story or (req.exact_aspect and total == 1):
         _save(job_id, status="compositing", message="原片已保存，正在本地合成")
@@ -1311,6 +1498,7 @@ def job_history():
         rows = sorted(_jobs.items(), key=lambda pair: pair[1].get("started_at", 0), reverse=True)
         return {"jobs": [{
             "job_id": key, "status": job["status"], "mode": job["mode"],
+            "hosted_quote": job.get("hosted_quote"),
             "started_at": job["started_at"], "total": job["total"],
             "completed": len(job.get("segment_paths", [])), "media": job.get("media"),
             "soundtrack_count": len(job.get("soundtracks", [])),

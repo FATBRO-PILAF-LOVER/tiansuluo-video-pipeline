@@ -10,10 +10,12 @@ import story_timing
 # ============ 加载 .env（本机私密配置，不硬编码、不入库）============
 # 项目根目录的 .env 存放个人密钥（AutoDL token 等）。
 # .env 已被 .gitignore 忽略，开源时只提供 .env.example 模板。
-def _load_dotenv():
-    env_path = os.getenv("TSSL_ENV_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
-    if not os.path.exists(env_path):
-        return
+ENV_FILE = os.getenv("TSSL_ENV_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+HOSTED_ENV_KEYS = frozenset(k for k in os.environ if k.startswith("TSSL_HOSTED_"))
+
+
+def read_dotenv(env_path):
+    values = {}
     with open(env_path, "r", encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
@@ -22,9 +24,15 @@ def _load_dotenv():
             key, _, val = line.partition("=")
             key = key.strip()
             val = val.strip()
-            # 只设置尚未在环境中存在的变量（环境变量优先级更高）
-            if key.startswith("TSSL_") and val and key not in os.environ:
-                os.environ[key] = val
+            if key.startswith("TSSL_") and val:
+                values.setdefault(key, val)
+    return values
+
+
+def _load_dotenv():
+    if os.path.exists(ENV_FILE):
+        for key, val in read_dotenv(ENV_FILE).items():
+            os.environ.setdefault(key, val)
 
 _load_dotenv()
 

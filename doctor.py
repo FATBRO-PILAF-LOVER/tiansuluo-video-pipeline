@@ -59,8 +59,15 @@ def check(online=False):
         print(f"[配置] {writer['label']} / {writer['model']}（未发起编剧）")
     else:
         print("[可选] 未配置编剧，可先用原文生成。Windows x64 可在工作台的「编剧设置」安装本机编剧。")
+    hosted = caps["hosted"]
+    if hosted["configured"]:
+        print("[配置] AutoDL 托管已填写独立令牌（未验证权限）。单次高峰估价上限"
+              f" ¥{hosted['limit_fen']/100:.2f}。私有传图配置：{'齐全' if hosted['storage'] else '未配置'}")
     if caps["video"] == "unconfigured":
-        print("[待配置] 前端与角色库可用。生成需配置 TSSL_COMFYUI_URL 或 TSSL_AUTODL_TOKEN")
+        if hosted["configured"]:
+            print("仅使用托管时无需实例。自检不进行收费调用，请在工作台选择托管。")
+            return
+        print("[待配置] 可选 TSSL_HOSTED_TOKEN、TSSL_COMFYUI_URL 或 TSSL_AUTODL_TOKEN")
         if online:
             raise RuntimeError("没有可检查的视频端点")
         return

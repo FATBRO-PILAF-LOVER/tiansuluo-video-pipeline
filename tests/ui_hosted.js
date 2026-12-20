@@ -1,0 +1,61 @@
+// All paid actions are intercepted by the isolated ui_smoke server.
+const frame=document.querySelector('iframe');
+let stage=0;
+const check=(ok,why)=>{if(!ok)throw new Error(why);};
+const tick=setInterval(()=>{
+  const doc=frame.contentDocument;
+  const id=n=>doc.getElementById(n);
+  const select=name=>doc.querySelector('select[aria-label="'+name+'"]');
+  const set=(name,value)=>{
+    const el=select(name);el.value=value;
+    check(el.value===value,'unavailable '+name+' '+value);
+    el.dispatchEvent(new Event('change',{bubbles:true}));
+  };
+  const btn=name=>[...doc.querySelectorAll('button')].find(n=>n.textContent.trim()===name&&!n.disabled);
+  const report=msg=>{clearInterval(tick);fetch('/test-result',{method:'POST',body:msg});};
+  const fits=()=>check(doc.documentElement.scrollWidth<=doc.documentElement.clientWidth+1,'overflow');
+  try{
+    if(stage===3&&btn('核对并续接任务')){
+      btn('核对并续接任务').click();
+      check(id('modal').textContent.includes('50 秒预估 ¥2.00–¥2.50'),'incorrect remaining fee');
+      check(id('modal').scrollWidth<=id('modal').clientWidth+1,'recovery overflow');
+      stage++;btn('只取回已提交段').click();return;
+    }
+    if(stage===4&&!id('modal').open){fits();report('ok');return;}
+    if(!select('视频服务'))return;
+    if(stage===0){
+      check(select('视频服务').value==='classic','changed default');
+      set('视频服务','hosted');
+      check(!btn('20 秒'),'extra long clip');
+      check(doc.body.textContent.includes('¥0.24–¥0.30'),'estimate missing');
+      check(doc.body.textContent.includes('TSSL_HOSTED_TOKEN'),'missing setup instructions');
+      btn('托管说明').click();stage=.5;btn('重新读取托管配置').click();
+    }else if(stage===.5&&!id('modal').open){
+      btn('填入示例').click();fits();stage=1;btn('选择角色').click();
+    }else if(stage===1&&btn('使用')){
+      btn('使用').click();
+      check(!!btn('仅用角色描述'),'text-only role missing');
+      set('画质','high');set('画幅','1:1');
+      check(!btn('一键成片'),'2K square enabled');
+      set('画幅','9:16');set('画质','standard');
+      btn('一键成片').click();
+      const field=id('modal').querySelector('input[type=url]');
+      check(field,'missing manual URL');
+      field.value='https://img.invalid/a.png?test=canary';
+      check(id('modal').scrollWidth<=id('modal').clientWidth+1,'dialog overflow');
+      stage++;btn('开始生成').click();
+    }else if(stage===2&&id('feedback').textContent.includes('offline test')){
+      check(!JSON.stringify(frame.contentWindow.localStorage).includes('canary'),'link persisted');
+      btn('连续故事').click();
+      set('视频服务','hosted_s3');
+      btn('延至 60 秒').click();btn('设为 6 段 × 10 秒').click();
+      check(doc.body.textContent.includes('¥2.40–¥3.00'),'long price');
+      set('画质','high');check(!btn('一键成片'),'budget ignored');
+      set('画质','standard');
+      check(!select('转场').querySelector('option[value=motion]'),'unsupported motion');
+      fits();btn('一键成片').click();
+      check(id('modal').textContent.includes('暂存'),'no storage notice');
+      stage++;btn('开始生成').click();
+    }
+  }catch(e){report('stage '+stage+' '+e.message);}
+},120);

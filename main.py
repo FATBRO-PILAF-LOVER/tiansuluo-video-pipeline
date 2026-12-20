@@ -101,7 +101,13 @@ def execute(args, client):
     print(f"请保留编号。断线后用 python main.py --{'job' if args.generate else 'draft'} {key} --port {args.port} 查询",
           file=sys.stderr, flush=True)
     if args.generate:
-        fields.update(request_id=key, shutdown_after=True, quality=args.quality)
+        backend = getattr(args, "video_backend", "classic")
+        fields.update(request_id=key, shutdown_after=backend == "classic", quality=args.quality)
+        if backend != "classic":
+            if backend == "hosted" and any(r.get("image") for r in fields["ref_images"]):
+                raise ValueError("已有图链请用工作台填写。命令行传图请选择 hosted_s3。")
+            fields["video_backend"] = backend
+            base += "hosted/"
         if args.story:
             fields.update(auto_plan=True, transition="auto")
         elif args.raw:
@@ -132,6 +138,8 @@ def arguments(argv=None):
     p.add_argument("--durations", metavar="秒,秒,…", help="逐段指定故事时长，如 --story 3 --durations 5,12,7")
     p.add_argument("--ratio", choices=["9:16", "16:9", "1:1"])
     p.add_argument("--quality", choices=["draft", "standard", "high"], default="standard")
+    p.add_argument("--video-backend", choices=["classic", "hosted", "hosted_s3"], default="classic",
+                   help="生成服务。hosted 纯文字，hosted_s3 自动传图，均按秒收费")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--write-only", action="store_true", help="仅编剧，外部模型可能收费")
     mode.add_argument("--generate", action="store_true", help="提交视频，必要时启动收费资源")
@@ -183,6 +191,8 @@ def arguments(argv=None):
         if position in positions or not 1 <= len(text.strip()) <= 160:
             p.error("每段只能指定一次剧情，请输入 1 到 160 个字")
         positions.add(position)
+    if a.video_backend != "classic" and not a.generate:
+        p.error("--video-backend 仅用于 --generate，续接使用原任务服务")
     return a
 
 

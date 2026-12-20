@@ -1,0 +1,363 @@
+"""Hosted H3 protocol tests. No paid service, user credentials or uploads."""
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
+import socket
+from urllib.parse import urlsplit, parse_qs
+
+from tests.support import Isolated, config, film, planner, requests, s, sample, video
+import hosted_h3 as h
+import main
+
+
+class Reply:
+    def __init__(self, data=None, content=b"", status=200):
+        self.data = data
+        self.status_code = status
+        self.content = content
+        self.headers = {"Content-Length":str(len(content))}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def json(self):
+        return {"code":"Success", "data":self.data}
+
+    def iter_content(self, chunk):
+        yield self.content
+
+
+class Hosted(Isolated):
+    def setUp(self):
+        super().setUp()
+        sample(self.root/"shot.mp4", "blue", True)
+        self.binary = (self.root/"shot.mp4").read_bytes()
+        self.key = "e"*32
+        self.payload = dict(video_backend="hosted", duration_sec=6, theme="散步", script="雨后散步",
+                            request_id=self.key)
+        self.posts, self.reads, self.downloads = [], [], []
+        self.fault = ""
+        self.marker = "only-present-in-signature"
+        self.image = "https://images.example.org/1.png?sign="+self.marker
+        self.url = "https://media.example.org/file.mp4?sign="+self.marker
+        env = patch.dict(os.environ, TSSL_HOSTED_TOKEN="fake-hosted", TSSL_HOSTED_MAX_YUAN="3")
+        env.start()
+        self.addCleanup(env.stop)
+        self.swap(requests.Session, "request", self.network)
+        self.swap(socket, "getaddrinfo", lambda *a,**kw:[(0,0,0,"",("8.8.8.8",443))])
+        for obj, key in [(s,"_select"), (s,"_shutdown_after"), (video,"load_workflow_template"),
+                         (s.watchdog,"job_started"), (s.watchdog,"job_finished")]:
+            self.swap(obj, key, self.forbidden)
+        self.swap(config, "COMFYUI_BASE_URL", "")
+
+    def forbidden(self, *args, **kwargs):
+        self.fail("hosted generation must not use instances or the local template")
+
+    def network(self, method, url, **kw):
+        self.assertIs(kw.get("allow_redirects"), False)
+        if url == self.url:
+            self.downloads.append(url)
+            self.assertNotIn("Authorization", kw.get("headers",{}))
+            return Reply(content=b"truncated" if self.fault=="corrupt" else self.binary)
+        self.assertTrue(url.startswith(h.ROOT+"/"),url)
+        self.assertEqual(kw["headers"]["Authorization"], "fake-hosted")
+        if method == "POST":
+            self.posts.append((url.split("/")[-1],kw["json"]))
+            if self.fault=="lost":
+                raise requests.Timeout(self.marker)
+            if self.fault=="rejected":
+                return Reply(status=403)
+            return Reply({"task_id":f"remote-{len(self.posts):02d}"})
+        self.assertEqual(method, "GET")
+        task = url.split("/")[-1]
+        self.reads.append(task)
+        if self.fault=="timeout":
+            raise requests.Timeout(self.marker)
+        if self.fault=="wrong":
+            task = "wrong-id"
+        if self.fault=="busy" or (self.fault=="second" and task=="remote-02"):
+            return Reply({"task_id":task,"status":"QUEUED"})
+        return Reply({"task_id":task, "status":"completed" if len(self.posts)%2 else "SUCCESS",
+                      "results":[{"type":"video","url":self.url}]})
+
+    def run_one(self, status="done", **args):
+        r = self.api.post("/api/hosted/generate",json={**self.payload,**args})
+        self.assertEqual(r.status_code,200,r.text)
+        return self.wait_job(self.key,status)
+
+    def story(self, n=3, **changes):
+        data = dict(video_backend="hosted", request_id=self.key,
+                    segments=planner._render(film(n),[],5,"9:16")["segments"],
+                    outline="小船过桥", transition="auto")
+        return self.api.post("/api/hosted/story/generate", json={**data,**changes})
+
+    def resume(self, **changes):
+        return self.api.post(f"/api/generate/{self.key}/resume",json=changes)
+
+    def reload(self):
+        s._jobs.clear()
+        s._restore_jobs()
+
+    def test_preview_no_billing_and_manual_ref_private(self):
+        ref = self.actor()
+        data = dict(ref_images=[ref],hosted_urls=[self.image])
+        self.assertEqual(self.api.post("/api/prompt/preview",json={**self.payload,**data}).status_code,200)
+        self.assertFalse(self.posts)
+        result = self.run_one(**data)
+        self.assertEqual(result["hosted_quote"]["high_fen"],30)
+        self.assertEqual(len(self.posts),1)
+        which, payload = self.posts[0]
+        self.assertEqual((which,payload["ref_image_0"],payload["resolution"]),(h.U24,self.image,"768p竖"))
+        self.assertIn("白色围巾",payload["prompt"])
+        self.assertIn("<Picture 1>",payload["prompt"])
+        self.assertNotIn("hosted_urls",result)
+        for info in (s._checkpoint(self.key).read_text("utf8"), json.dumps(result),
+                     self.api.get("/api/jobs").text, self.api.get("/api/capabilities").text):
+            self.assertNotIn(self.marker,info)
+            self.assertNotIn("fake-hosted",info)
+        self.assertEqual(self.run_one(**data)["status"],"done")
+        self.assertEqual(len(self.posts),1)
+
+    def test_reload_only_hosted_settings_no_echo_or_network(self):
+        settings = self.root/"private.env"
+        self.swap(config, "ENV_FILE", str(settings))
+        self.swap(config, "HOSTED_ENV_KEYS", {"TSSL_HOSTED_MAX_YUAN"})
+        self.swap(h, "_file_values", {})
+        settings.write_text(f"TSSL_HOSTED_TOKEN={self.marker}\nTSSL_HOSTED_MAX_YUAN=50\nTSSL_WRITER=other", "utf-8-sig")
+        before = dict(os.environ)
+        response = self.api.post("/api/hosted/reload", json={})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["configured"])
+        self.assertEqual(response.json()["limit_fen"], 300)
+        self.assertNotIn(self.marker, response.text)
+        self.assertEqual(h._env("TOKEN"), self.marker)
+        self.assertEqual(before, dict(os.environ))
+        settings.write_bytes(b"\xff")
+        self.assertEqual(self.api.post("/api/hosted/reload").status_code, 400)
+        self.assertEqual(h._env("TOKEN"), self.marker)
+        settings.write_text("", "utf8")
+        self.assertFalse(self.api.post("/api/hosted/reload").json()["configured"])
+        self.assertFalse(self.posts or self.reads or self.downloads)
+
+    def test_no_config_change_while_generating(self):
+        s._jobs[self.key] = dict(status="generating", request={"video_backend":"hosted_s3"})
+        with patch.object(h, "reload_settings", side_effect=self.forbidden):
+            self.assertEqual(self.api.post("/api/hosted/reload").status_code, 409)
+
+    def test_limits_bad_url_and_routing(self):
+        ref = self.actor()
+        for change in [dict(duration_sec=16),dict(duration_sec=None),dict(quality="high"),
+                       dict(ref_images=[ref]), dict(shutdown_after=True),dict(video_backend="classic"),
+                       dict(ref_images=[ref],video_backend="hosted_s3"),
+                       dict(ref_images=[ref],hosted_urls=["https://127.0.0.1/p.png"]),
+                       dict(ref_images=[ref],hosted_urls=["http://public.test/a.png"]),
+                       dict(ref_images=[ref],hosted_urls=[self.image],quality="high",aspect_ratio="1:1")]:
+            self.assertEqual(self.api.post("/api/hosted/generate",json={**self.payload,**change}).status_code,400)
+        self.assertEqual(self.api.post("/api/generate",json=self.payload).status_code,400)
+        self.assertEqual(self.story(transition="motion").status_code,400)
+        self.assertEqual(self.story(transition="frame").status_code,400)
+        for value in ("0","NaN","-1","1.234","0.29"):
+            os.environ["TSSL_HOSTED_MAX_YUAN"]=value
+            self.assertEqual(self.api.post("/api/hosted/generate",json=self.payload).status_code,400)
+        os.environ["TSSL_HOSTED_MAX_YUAN"]="3"
+        os.environ.pop("TSSL_HOSTED_TOKEN")
+        self.swap(s.ac,"TOKEN","fake-manager")
+        self.assertEqual(self.api.post("/api/hosted/generate",json=self.payload).status_code,400)
+        self.assertFalse(self.posts)
+        self.assertFalse(s._jobs)
+
+    def test_2k_landscape(self):
+        self.run_one(ref_images=[self.actor()],hosted_urls=[self.image],quality="high",aspect_ratio="16:9")
+        self.assertEqual(self.posts[0][0],h.TWO_K)
+        self.assertEqual(self.posts[0][1]["resolution"],"1440p横")
+
+    def test_text_and_cli(self):
+        args = main.arguments(["散步","--raw","--generate","--request-id",self.key,
+                               "--video-backend","hosted","--quality","draft","--ratio","1:1"])
+        def call(method, url, json, **kwargs):
+            return self.api.request(method, urlsplit(url).path, json=json)
+        self.assertEqual(main.execute(args,SimpleNamespace(request=call))["job_id"],self.key)
+        job = self.wait_job(self.key,"done")
+        self.assertEqual(job["workflow_id"],h.TEXT)
+        self.assertEqual(self.posts[0][1]["resolution"],"480p(1:1)")
+        self.assertNotIn("ref_image_0",self.posts[0][1])
+        self.assertFalse(job["shutdown_after"])
+
+    def test_timed_out_middle_segment_reconnect_and_retake(self):
+        self.swap(config,"POLL_TIMEOUT_SEC",.02)
+        self.fault="second"
+        self.assertEqual(self.story().status_code,200)
+        paused=self.wait_job(self.key,"paused")
+        self.assertEqual(paused["prompt_id"],"remote-02")
+        self.assertEqual(len(self.posts),2)
+        self.reload()
+        self.fault=""
+        self.assertEqual(self.resume().status_code,200)
+        done=self.wait_job(self.key,"done")
+        self.assertEqual(len(self.posts),3)
+        self.assertEqual(done["links"],["cut"]*3)
+        self.assertEqual(done["media"]["frames"],36)
+        self.assertEqual(len(done["chapter_starts"]),3)
+        self.assertEqual(self.story(source_job_id=self.key,reuse_count=2,request_id="b"*32).status_code,200)
+        new=self.wait_job("b"*32,"done")
+        self.assertEqual(len(self.posts),4)
+        self.assertEqual(new["segment_paths"][:2],done["segment_paths"][:2])
+        self.assertEqual(new["hosted_quote"]["high_fen"],25)
+
+    def test_unknown_receipt_requires_matching_number_never_resubmits(self):
+        self.fault="lost"
+        unknown=self.run_one("unknown")
+        self.assertNotIn(self.marker,unknown["message"])
+        self.assertFalse(unknown["can_retry_start"])
+        self.reload()
+        self.assertEqual(self.resume().status_code,409)
+        self.fault="wrong"
+        self.assertEqual(self.resume(task_id="remote-01").status_code,409)
+        self.fault=""
+        self.assertEqual(self.resume(task_id="remote-01").status_code,200)
+        self.wait_job(self.key,"done")
+        self.assertEqual(len(self.posts),1)
+
+    def test_retrieve_only_then_relink_without_reposting(self):
+        self.swap(config, "POLL_TIMEOUT_SEC", .02)
+        self.fault = "second"
+        self.assertEqual(self.story(ref_images=[self.actor()], hosted_urls=[self.image]).status_code, 200)
+        self.wait_job(self.key, "paused")
+        self.reload()
+        self.fault = ""
+        with patch.dict(os.environ, TSSL_HOSTED_MAX_YUAN="0"):
+            self.assertEqual(self.resume(retrieve_only=True).status_code, 200)
+            job = self.wait_job(self.key, "paused")
+            self.assertEqual(len(job["segment_paths"]), 2)
+            self.assertIsNone(job["prompt_id"])
+            self.assertEqual(self.resume(retrieve_only=True).status_code, 409)
+        self.assertEqual(len(self.posts), 2)
+        self.reload()
+        self.assertEqual(self.resume().status_code, 200)
+        self.wait_job(self.key, "paused")
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.resume(hosted_urls=[self.image+"-new"]).status_code, 200)
+        self.wait_job(self.key, "done")
+        self.assertEqual(len(self.posts), 3)
+        self.assertEqual(self.posts[-1][1]["ref_image_0"], self.image+"-new")
+        self.assertNotIn(self.marker, s._checkpoint(self.key).read_text("utf8"))
+
+    def test_unknown_retrieval_stops_before_new_submit(self):
+        self.fault = "lost"
+        self.assertEqual(self.story(n=2).status_code, 200)
+        self.wait_job(self.key, "unknown")
+        self.reload()
+        self.fault = ""
+        self.assertEqual(self.resume(task_id="remote-01", retrieve_only=True).status_code, 200)
+        job = self.wait_job(self.key, "paused")
+        self.assertEqual(len(job["segment_paths"]), 1)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_receipt_write_failure_is_recoverable(self):
+        save = s.save_json
+        def fail_after_receipt(path, record):
+            if record.get("prompt_id"):
+                raise OSError("disk full")
+            return save(path, record)
+        with patch.object(s, "save_json", fail_after_receipt):
+            job = self.run_one("paused")
+            self.assertTrue(job["storage_error"])
+            self.assertEqual(job["prompt_id"], "remote-01")
+            self.assertEqual(self.resume().status_code, 507)
+        self.assertEqual(self.resume().status_code, 200)
+        self.wait_job(self.key, "done")
+        self.assertEqual(len(self.posts), 1)
+
+    def test_read_outage_then_partial_file(self):
+        self.fault="timeout"
+        self.run_one("paused")
+        self.assertEqual(self.reads,["remote-01"]*3)
+        self.fault="corrupt"
+        self.assertEqual(self.resume().status_code,200)
+        self.wait_job(self.key,"paused")
+        self.assertFalse(list(Path(config.OUTPUTS_DIR).iterdir()))
+        self.fault=""
+        self.assertEqual(self.resume().status_code,200)
+        self.wait_job(self.key,"done")
+        self.assertEqual(len(self.posts),1)
+
+    def test_reject_no_instance_retry(self):
+        self.fault="rejected"
+        self.assertFalse(self.run_one("failed")["can_retry_start"])
+        self.assertEqual(self.api.post(f"/api/generate/{self.key}/retry-start").status_code,409)
+        self.assertEqual(len(self.posts),1)
+
+    def test_private_storage_uses_actual_tail_frame_and_one_writer_request(self):
+        calls = []
+        def stage(path, digest=None):
+            calls.append((Path(path).read_bytes()[:8],digest))
+            return str(len(calls))
+        store = SimpleNamespace(stage=stage,link=lambda key:self.image+"&id="+key)
+        self.swap(h,"PrivateMedia",lambda:store)
+        caps=h.capabilities()
+        self.swap(h,"capabilities",lambda:{**caps,"storage":True})
+        with patch.object(planner,"generate_story_segments",return_value=planner._render(
+                film(3),[],5,"9:16")) as writer:
+            r=self.story(video_backend="hosted_s3",ref_images=[self.actor()],segments=[],
+                         count=3,seconds=5,auto_plan=True)
+            self.assertEqual(r.status_code,200,r.text)
+            job=self.wait_job(self.key,"done")
+            writer.assert_called_once()
+        self.assertEqual(job["links"],["cut","frame","frame"])
+        self.assertEqual(len(calls),3)
+        self.assertEqual(calls[1][0],b"\x89PNG\r\n\x1a\n")
+        self.assertIn("<Picture 2>",self.posts[1][1]["prompt"])
+        self.assertEqual(self.posts[2][1]["ref_image_1"],self.image+"&id=3")
+        self.assertNotIn(self.marker,json.dumps(job))
+
+    def test_real_s3_signer_offline(self):
+        if not h.importlib.util.find_spec("boto3"):
+            self.skipTest("optional requirements-hosted.txt")
+        from botocore.stub import Stubber, ANY
+        os.environ.update(TSSL_HOSTED_S3_ENDPOINT="https://s3.example.org",
+                          TSSL_HOSTED_S3_REGION="us-east-1", TSSL_HOSTED_S3_BUCKET="temp-bucket",
+                          TSSL_HOSTED_S3_ACCESS_KEY="test-id", TSSL_HOSTED_S3_SECRET_KEY="test-secret")
+        media=h.PrivateMedia()
+        with Stubber(media.client) as stub:
+            stub.add_response("put_object", {}, {"Bucket":"temp-bucket","Key":ANY,"Body":b"test",
+                                                 "ContentType":"image/png"})
+            path=self.root/"actor.png"
+            path.write_bytes(b"test")
+            key=media.stage(path)
+            self.assertRegex(key,r"^tiansuluo-temp/[a-f0-9]{32}\.png$")
+            parsed=urlsplit(media.link(key))
+            self.assertEqual(parsed.path,"/temp-bucket/"+key)
+            self.assertEqual(parse_qs(parsed.query)["X-Amz-Expires"],["3600"])
+            stub.assert_no_pending_responses()
+
+    def test_hosted_60s_ceiling_and_2k_budget(self):
+        data=dict(seconds=10,auto_plan=True,segments=[],count=6,long_story=True)
+        with patch.object(s, "_launch"):
+            self.assertEqual(self.story(**data,quality="high",ref_images=[self.actor()],
+                                        hosted_urls=[self.image]).status_code,400)
+            self.assertEqual(self.story(**data).status_code,200)
+        quote=s._jobs[self.key]["hosted_quote"]
+        self.assertEqual((quote["low_fen"],quote["high_fen"]),(240,300))
+
+    def test_interrupted_submit_restarts_unknown(self):
+        self.fault="lost"
+        self.run_one("unknown")
+        saved=s._checkpoint(self.key)
+        j=json.loads(saved.read_text("utf8"))
+        j.update(status="generating",submitting=True)
+        saved.write_text(json.dumps(j), encoding="utf8")
+        self.reload()
+        self.assertEqual(s._jobs[self.key]["status"],"unknown")
+        self.assertEqual(self.resume().status_code,409)
+        self.assertEqual(len(self.posts),1)
+
+    def test_result_must_not_point_at_internal_service(self):
+        self.swap(socket,"getaddrinfo",lambda *a,**kw:[(0,0,0,"",("127.0.0.1",443))])
+        job=self.run_one("paused")
+        self.assertEqual(job["prompt_id"],"remote-01")
+        self.assertFalse(self.downloads)

@@ -86,13 +86,20 @@ const tick=setInterval(()=>{
  }else if(step===5&&v?.readyState&&last&&!v.src.includes('?index=')){
    step++;last.click();
  }else if(step===6&&v&&!v.seeking&&Math.abs(v.currentTime-OFFSET)<.02){
-   get('screen').scrollIntoView({block:'start'});report('ok');
+   const swap=btn('同稿换服务');
+   if(!swap)return report('missing service comparison');
+   swap.click();btn('创建对比草稿').click();
+   if(!btn('导出分镜'))return report('comparison lost storyboard');
+   if(!doc.body.textContent.includes('10 秒预估'))return report('comparison lost timing');
+   if(doc.querySelector('select[aria-label="视频服务"]')?.value!=='hosted')return report('comparison lost backend');
+   if(get('idea').value!=='演示')return report('comparison lost outline');
+   report('ok');
  }else if(v?.error)report('playback error '+v.error.code);
 },100);
 </script>"""
 
 
-def run(case, browser, width, snapshot=None, playback=None, board=None):
+def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=False):
     calls, results, unexpected, visits = [], [], [], []
     intercepted = []
     finished = threading.Event()
@@ -101,8 +108,8 @@ def run(case, browser, width, snapshot=None, playback=None, board=None):
         last = media.chapter_starts(job["clips"], job["media"])[-1]
         html = (PLAYER.replace("WIDTH", str(width)).replace("COUNT", str(job["total"]))
                 .replace("OFFSET", str(last)))
-    elif board:
-        script = Path(__file__).with_name("ui_storyboard.js").read_text(encoding="utf-8")
+    elif board or hosted:
+        script = Path(__file__).with_name("ui_hosted.js" if hosted else "ui_storyboard.js").read_text(encoding="utf-8")
         html = PAGE.split("<script>")[0].replace("WIDTH", str(width)) + "<script>" + script + "</script>"
     else:
         html = PAGE.replace("WIDTH", str(width)).replace("DISPLAY", "true" if snapshot else "false")
@@ -129,6 +136,11 @@ def run(case, browser, width, snapshot=None, playback=None, board=None):
                 return self.reply(html.encode(), "text/html;charset=utf-8")
             if board and path == "/board-fixture":
                 return self.reply(json.dumps(board).encode(), "application/json")
+            if hosted and len(intercepted) >= 2 and path == "/api/generate/"+intercepted[1]["request_id"]:
+                job = dict(intercepted[1], mode="story", total=6, segment_paths=[], clips=[],
+                           plans=[dict(duration_sec=10, script="演示")]*6, message="模拟断线",
+                           status="paused", prompt_id="remote-01")
+                return self.reply(json.dumps(job).encode(), "application/json")
             if playback and path in ("/api/jobs", "/api/generate/"+playback, "/api/video/"+playback):
                 headers = {"Range": self.headers["Range"]} if self.headers.get("Range") else {}
                 r = case.api.get(self.path, headers=headers)
@@ -143,8 +155,13 @@ def run(case, browser, width, snapshot=None, playback=None, board=None):
                     pass  # Switching clips cancels the old video request.
                 return
             if path in ("/", "/api/capabilities", "/api/characters", "/api/writer/setup",
-                        "/api/instance/status") or path.startswith("/static/"):
+                        "/api/instance/status") or path.startswith("/static/") or (hosted and path.startswith("/api/characters/")):
                 r = case.api.get(path)
+                if hosted and path == "/api/capabilities":
+                    caps = r.json()
+                    caps.update(video="unconfigured",writer={"configured":True,"provider":"local","label":"本机编剧"})
+                    caps["hosted"].update(configured=False,storage=False)
+                    return self.reply(json.dumps(caps).encode(),"application/json")
                 if board and path == "/api/capabilities":
                     # Expose the confirmation dialog. The handler below never forwards a render.
                     return self.reply(json.dumps(dict(r.json(), video="direct")).encode(), "application/json")
@@ -166,7 +183,17 @@ def run(case, browser, width, snapshot=None, playback=None, board=None):
                 calls.append(json.loads(data))
                 r = case.api.post(self.path, json=calls[-1])
                 return self.reply(r.content, "application/json", r.status_code)
-            if board and self.path == "/api/story/generate":
+            if hosted and self.path == "/api/hosted/reload":
+                cfg = dict(s.hosted.capabilities(), configured=True, storage=True)
+                return self.reply(json.dumps(cfg).encode(), "application/json")
+            if hosted and self.path == "/api/hosted/story/generate":
+                intercepted.append(json.loads(data))
+                return self.reply(b'{}', "application/json")
+            if hosted and len(intercepted) == 2 and self.path == "/api/generate/"+intercepted[1]["request_id"]+"/resume":
+                intercepted.append(json.loads(data))
+                return self.reply(b'{}', "application/json")
+            if ((board and self.path == "/api/story/generate") or
+                    (hosted and self.path == "/api/hosted/generate")):
                 intercepted.append(json.loads(data))
                 return self.reply(b'{"detail":"offline test"}', "application/json", 400)
             if self.path != "/api/prompt/preview":
@@ -221,6 +248,19 @@ def run(case, browser, width, snapshot=None, playback=None, board=None):
     case.assertEqual(results, ["ok"], f"viewport {width}px, {len(calls)} preview(s), {unexpected}")
     case.assertFalse(unexpected)
     case.assertEqual(list(s._jobs), [playback] if playback else [])
+    if hosted:
+        case.assertEqual(len(intercepted),3)
+        first,second,recovery=intercepted
+        case.assertEqual(recovery, dict(retrieve_only=True, hosted_urls=[], task_id=""))
+        case.assertEqual(first["hosted_urls"],["https://img.invalid/a.png?test=canary"])
+        case.assertEqual(first["video_backend"],"hosted")
+        case.assertFalse(first["shutdown_after"] or second["shutdown_after"])
+        case.assertEqual(second["video_backend"],"hosted_s3")
+        case.assertNotIn("hosted_urls",second)
+        case.assertEqual((second["count"],second["seconds"],second["long_story"]),(6,10,True))
+        case.assertEqual(second["transition"],"auto")
+        print("PASS",width,"px hosted estimate, link privacy, 2K guard, S3 continuity, retrieve only (blocked)")
+        return
     if board:
         case.assertEqual(len(calls), 5)
         case.assertEqual(calls[0]["ref_images"], [])
@@ -243,6 +283,7 @@ def run(case, browser, width, snapshot=None, playback=None, board=None):
 
 def playback_fixture():
     """Two tiny local clips. Never submit work to the server."""
+    from tests.support import film, planner
     jid = "a"*32
     paths = [str(Path(config.OUTPUTS_DIR)/(name+".mp4")) for name in ("blue", "red")]
     for path, color in zip(paths, ("blue", "red")):
@@ -250,7 +291,8 @@ def playback_fixture():
     clips = [media.inspect_clip(path) for path in paths]
     merged = str(Path(config.FINAL_DIR)/"story.mp4")
     media.concat_shots(paths, merged, clips=clips)
-    s._jobs[jid] = dict(mode="story", status="done", total=2, started_at=1, request={"outline":"演示"},
+    plan = planner._render(film(2), [], 5, "9:16")
+    s._jobs[jid] = dict(mode="story", status="done", total=2, started_at=1, story=plan, request={"outline":"演示"},
                         clips=clips, themes=["蓝色", "红色"], segment_paths=paths,
                         subs=[{"output_path":p} for p in paths], output_path=merged,
                         media=media.inspect_clip(merged), message="成片已保存")
@@ -263,6 +305,7 @@ def main():
                         "Microsoft/Edge/Application/msedge.exe")
     parser.add_argument("--preview-dir", type=Path, help="Save additional writer setup screenshots")
     parser.add_argument("--playback", action="store_true", help="Also exercise H.264 chapter seeking and raw clip switching")
+    parser.add_argument("--hosted", action="store_true", help="Check hosted forms without any external service")
     parser.add_argument("--storyboard", action="store_true", help="Also check JSON import, editing, preview and export")
     args = parser.parse_args()
     if not args.browser.is_file():
@@ -291,6 +334,14 @@ def main():
             jid = playback_fixture()
             for width in (390, 1280):
                 run(case, args.browser, width, playback=jid)
+            s._jobs.pop(jid)
+        if args.hosted:
+            shot=case.root/"actor.mp4"
+            sample(shot,"blue")
+            (Path(config.CHARACTER_LIB_DIR)/"阿圆"/"portrait.png").write_bytes(Path(media.end_frame(str(shot))).read_bytes())
+            for width in (390,1280):
+                dest=args.preview_dir.resolve()/f"hosted-{width}.png" if args.preview_dir else None
+                run(case,args.browser,width,snapshot=dest,hosted=True)
     finally:
         case.doCleanups()
 
