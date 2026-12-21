@@ -142,9 +142,10 @@ const storyCap=t=>t.longStory===true?longCap():standardCap();
 const storyMin=()=>caps.min_story_seconds??4;
 const storyMax=()=>caps.max_story_seconds??Math.min(48,caps.max_seconds);
 const temporary=t=>t.backend==='hosted_temp';
-const autoUpload=t=>t.backend==='hosted_s3'||temporary(t);
+const inlineUpload=t=>t.backend==='hosted_direct';
+const autoUpload=t=>inlineUpload(t)||t.backend==='hosted_s3'||temporary(t);
 const hosted=t=>t.backend==='hosted'||autoUpload(t);
-const defaultUpload=()=>caps.hosted?.storage?'hosted_s3':caps.hosted?.temporary?'hosted_temp':'hosted';
+const defaultUpload=()=>caps.hosted?.inline?'hosted_direct':caps.hosted?.storage?'hosted_s3':'hosted';
 const imageCount=t=>t.refs.filter(r=>r.image).length;
 const imageLimit=t=>hosted(t)?(['high','hd'].includes(t.quality)?7:9):caps.max_images;
 const clipMax=t=>Math.min(isStory(t)?storyMax():caps.max_seconds,hosted(t)?15:Infinity);
@@ -732,7 +733,8 @@ function hostedPrice(t){
 function hostedProblem(t){
   if(!caps.hosted?.configured)return '请在本机 .env 设置 TSSL_HOSTED_TOKEN，再点「托管说明 → 重新读取托管配置」。';
   if(temporary(t)&&!caps.hosted.temporary)return '请重启新版服务以启用临时传图。';
-  if(t.backend==='hosted_s3'&&!caps.hosted.storage)return '未配置私有存储，可选临时公开传图或手填链接。';
+  if(inlineUpload(t)&&!caps.hosted.inline)return '请重启新版工作台，以启用 AutoDL 直传。';
+  if(t.backend==='hosted_s3'&&!caps.hosted.storage)return '未配置私有存储，可选直传 AutoDL 或手填链接。';
   if(autoUpload(t)&&!imageCount(t))return '请选择带图的角色或改用纯文字托管。';
   if(['hd','high'].includes(t.quality)&&(!imageCount(t)||t.ratio==='1:1'))return '1080p 和 2K 需要 1–7 张参考图，画幅请选择横屏或竖屏。';
   if(t.quality==='detail'&&(!imageCount(t)||t.ratio==='1:1'))return '1088p 增强需要 1–9 张参考图，画幅请选择横屏或竖屏。';
@@ -753,7 +755,8 @@ function hostedGuide(){
   },'strong','refresh');
   modal('接入 AutoDL 托管',
     manage,p('创建 ComfyUI 分组令牌，将它填入项目 .env 的 TSSL_HOSTED_TOKEN 并保存。点击下方按钮即可重新读取，无需重启。请勿使用实例管理令牌。'),
-    p('纯文字可直接提交。本机图片可经自有私有存储或 tmpfiles.org 临时公开传图。临时方式无需填写链接，持链接者可读，申请 1 小时过期。敏感素材请用私有存储或租用实例。两种自动传图均支持尾帧参考。'),
+    p('纯文字只发提示词和参数。有图时建议选「直传 AutoDL」，工作台会在本机去除图片元数据，随任务直接发送参考图和需要的尾帧，无需图床或外链。直传失败不会切换其他方式。'),
+    p('也可选自有私有存储、手填 HTTPS 链接，或逐次同意后使用 tmpfiles.org 临时公开传图。公开链接持有者可读，申请 1 小时过期。'),
     p('每段 1–15 秒，连续故事仍从 4 秒起。价格按视频秒数预估，实际以平台账单为准。单次高峰估价上限由 TSSL_HOSTED_MAX_YUAN 控制。'),
     p('选托管不会关闭正在计费的实例，请单独核对算力详情。','warn'),row(button('关闭',close,'plain'),reload));
 }
@@ -765,6 +768,22 @@ const serviceName=t=>hosted(t)?'平台托管':caps.video==='direct'?'直连 Comf
 function scriptSource(t,body){
   if(isStory(t))return body.auto_plan?'自动编剧后生成':'沿用已确认的分镜';
   return body.script?(body.script===body.theme?'使用原文':'使用已确认的提示词'):'自动优化后生成';
+}
+function directCheck(t){
+  const status=small('仅检查本机文件，不会提交任务。');
+  status.setAttribute('aria-live','polite');
+  const check=button('本机检查图片',async()=>{
+    check.disabled=true;status.textContent='正在本机核对和编码图片…';
+    try{
+      const data=await api('hosted/check-images',{...base(t),quality:t.quality,video_backend:t.backend,
+        cast_id:currentReview(t)?.cast_id||''},'POST',90000);
+      status.className='small';
+      status.textContent=data.count+' 张图通过本机检查，编码后 '+(data.inline_bytes/1048576).toFixed(2)+
+        ' / '+data.limit_bytes/1048576+' MiB。未上传，未验证平台接收。';
+    }catch(e){status.className='warn';status.textContent=e.message;}
+    finally{check.disabled=false;}
+  },'outline tiny');
+  return row(check,status);
 }
 function servicePanel(t){
   if(!caps.hosted)return p('正在连接旧版工作台，尚无托管选项。请在任务完成并核对实例后退出旧服务，再双击 start.bat 启用新版。','warn');
@@ -790,15 +809,16 @@ function servicePanel(t){
   const panel=h('div','service',row(h('b','','在哪里生成视频'),button('托管说明',hostedGuide,'plain tiny','help')),options);
   if(remote){
     if(imageCount(t)){
-      const pick=choice('托管传图方式',[['hosted_temp','自动传图 · 临时公开'],['hosted_s3','自动传图 · 私有存储'+(caps.hosted.storage?'':'（未配置）')],['hosted','手动填写图片链接']],t.backend,choose);
-      pick.options[0].disabled=!caps.hosted.temporary;pick.options[1].disabled=!caps.hosted.storage;
+      const pick=choice('托管传图方式',[['hosted_direct','直传 AutoDL · 无需图床'],['hosted_s3','自动传图 · 私有存储'+(caps.hosted.storage?'':'（未配置）')],['hosted','手动填写图片链接'],['hosted_temp','第三方图床 · 临时公开']],t.backend,choose);
+      for(const opt of pick.options)opt.disabled=({hosted_direct:!caps.hosted.inline,hosted_temp:!caps.hosted.temporary,hosted_s3:!caps.hosted.storage})[opt.value]||false;
       panel.append(row(h('label','row','参考图',pick)));
+      if(inlineUpload(t)&&caps.hosted.inline)panel.append(directCheck(t));
     }else if(autoUpload(t)){
       panel.append(button('改用纯文字托管',()=>choose('hosted'),'outline tiny'));
     }
     const which=({high:'H3 2K',hd:'H3 极速 1080p',detail:'H3 画质增强 1088p'})[t.quality]||(imageCount(t)?'H3 U24':'H3 文生视频');
     panel.append(row(h('b','',which),h('strong','',priceText(hostedPrice(t)))),
-      small((temporary(t)?'确认后自动上传至 tmpfiles.org，申请 1 小时过期，持链接者可查看。':autoUpload(t)?'图片暂存至自己的私有存储。':imageCount(t)?'确认时填写每张图的 HTTPS 链接。':'只发送提示词和生成参数。')+
+      small((inlineUpload(t)?'参考图随任务直接发给 AutoDL，无需公开链接。':temporary(t)?'确认后自动上传至 tmpfiles.org，申请 1 小时过期，持链接者可查看。':autoUpload(t)?'图片暂存至自己的私有存储。':imageCount(t)?'确认时填写每张图的 HTTPS 链接。':'只发送提示词和生成参数。')+
         (isStory(t)?(canFrame(t)&&t.transition!=='cut'?'可用上一段尾帧作参考。':'各段独立生成后拼接。'):'')+'不会关闭已开机的实例。'));
   }else{
     panel.append(small(managed?'适合直接用角色仓库里的图片。需要时自动开机，开机限价 ¥'+caps.max_hourly+'/小时。':
@@ -806,6 +826,11 @@ function servicePanel(t){
   }
   if(currentReview(t))panel.append(p('已保留'+(isStory(t)?'分镜':'优化稿')+'，换服务无需重新编剧。','kept'));
   return panel;
+}
+function callLogs(){
+  const link=h('a','btn outline tiny','打开 AutoDL 调用日志 ↗');
+  link.href='https://www.autodl.art/large-model/call-logs';link.target='_blank';link.rel='noopener noreferrer';
+  return link;
 }
 function hostedDialog(t,question,needLinks,unknown,action,offerRetrieval=false,needsUpload=temporary(t)){
   const fields=[],links=[];
@@ -815,7 +840,7 @@ function hostedDialog(t,question,needLinks,unknown,action,offerRetrieval=false,n
       check('同意本次临时公开传图',false,value=>{approved=value;yes.disabled=!approved;}));
   }
   const id=h('input');id.autocomplete='off';id.placeholder='调用日志里的 task_id';
-  if(unknown)fields.push(field('仅填写核对过的原托管任务编号',id));
+  if(unknown)fields.push(callLogs(),field('仅填写核对过的原托管任务编号',id));
   if(needLinks){
     fields.push(p((offerRetrieval?'仅取回时无需填图。':'')+'按参考图顺序，填写同一张图片的临时 HTTPS 链接，确保有效期覆盖排队和所有分段。工作台不会验证远端图像内容，也不会保存链接。'));
     t.refs.filter(r=>r.image).forEach((r,i)=>{
@@ -843,11 +868,12 @@ function hostedDialog(t,question,needLinks,unknown,action,offerRetrieval=false,n
 }
 function confirmHosted(t,body){
   const issue=hostedProblem(t);if(issue)throw new Error(issue);
-  const assets=temporary(t)?'无需手动填写链接。':autoUpload(t)?'将把参考图及所需尾帧暂存到自有存储，并向 AutoDL 提供限时链接。':
+  const assets=inlineUpload(t)?imageCount(t)+' 张参考图'+(isStory(t)&&canFrame(t)&&t.transition!=='cut'?'和所需尾帧':'')+'随任务直传 AutoDL，不经第三方图床。':
+    temporary(t)?'无需手动填写链接。':autoUpload(t)?'将把参考图及所需尾帧暂存到自有存储，并向 AutoDL 提供限时链接。':
     imageCount(t)?'将向 AutoDL 提供下方链接。':'本次不发送图片。';
   const count=isStory(t)?t.count-(t.source?.count||0):1;
   const msg='平台托管 · '+scriptSource(t,body)+' · '+caps.hosted.rates[t.quality][0]+' · 本次生成 '+count+' 段，'+priceText(hostedPrice(t))+
-    '。按平台实际账单结算。'+assets;
+    '。按平台实际账单结算。'+assets+(t.fromUnknown?' 原任务回执不明。请先核对调用日志，新提交可能重复计费。':'');
   hostedDialog(t,msg,!autoUpload(t)&&imageCount(t),false,(urls,id,only,allow)=>{close();return submit(t,body,urls,allow);});
 }
 function hostedResume(t){
@@ -1008,6 +1034,9 @@ function showActions(t){
       }
       if(['paused','unknown'].includes(t.job.status)){
         btns.append(button('核对并续接任务',()=>hosted(t)?hostedResume(t):resume(t),'strong','refresh'));
+        if(caps.hosted?.inline&&hosted(t)&&!inlineUpload(t)&&t.job.status==='unknown'&&imageCount(t)&&
+           !isStory(t)&&t.job.plans?.length===1)
+          btns.append(button('复制为直传草稿',()=>revise(t,0,true),'outline','edit'));
         if(!hosted(t)&&!t.job.released)actions.append(button('我已核对，解除关机保护',()=>release(t),'plain danger'));
       }
       if(t.job.mode==='story'&&t.job.segment_paths.length>0 &&
@@ -1033,6 +1062,7 @@ function showActions(t){
   const num=story?t.count-(t.source?.count||0):1;
   const label=t.source?'重拍 '+num+' 段':story?(r?'生成 '+num+' 段并合成':'一键成片'):raw?'原文生成':r?'按剧本生成':'一键成片';
   const launch=button(label,()=>askSubmit(t),'strong','play');
+  if(t.fromUnknown)actions.append(row(p('原任务回执待核对。再次生成可能重复计费。','warn'),callLogs()));
   launch.disabled=!ready||t.writing||!!(t.review&&!r)||(!r&&story&&noWriter)||
     (hosted(t)?!!hostedProblem(t):caps.video==='unconfigured');
   actions.append(h('div','actionrow',write,launch));
@@ -1125,7 +1155,8 @@ function askSubmit(t){
     else text+=timingTitle(values)+'。';
     if(body.long_story)text+='本稿已超过 '+standardCap()+' 秒，请留意生成时间和费用。';
   }
-  confirmDialog('确认生成',serviceName(t)+' · '+scriptSource(t,body)+'。'+text+msg,'开始生成',()=>{close();return submit(t,body);});
+  confirmDialog('确认生成',serviceName(t)+' · '+scriptSource(t,body)+'。'+text+msg+
+    (t.fromUnknown?' 原托管任务仍待核对，再次生成可能重复计费。':''),'开始生成',()=>{close();return submit(t,body);});
 }
 async function submit(t,body,urls=[],allowPublic=false){
   if(t.jobId&&body.request_id!==t.jobId)return;
@@ -1175,14 +1206,20 @@ function compareDraft(t){
       notice('已沿用原稿，尚未提交。请核对服务、画质与转场。');
     },'strong')));
 }
-function revise(t,count){
+function revise(t,count,directCopy=false){
   const j=t.job;
   if(!j||!terminal(j.status))return;
   const next=fresh(t.i);hydrate(next,j);
   next.review=reviewFromJob(next,j);
+  if(hosted(t)&&j.status==='unknown')next.fromUnknown=t.jobId;
+  if(directCopy){
+    if(!next.review||!imageCount(next))throw new Error('请先核对原稿和参考图。');
+    next.backend='hosted_direct';
+  }
   if(count&&next.review)next.source={id:t.jobId,count};
   next.shutdown=true;
   drafts[t.i]=next;save(next);render();
+  if(directCopy)notice('已复制原稿、参考图和参数，尚未提交。原任务仍在作品记录中。');
   if(count)$('editor').querySelector('details[open]')?.scrollIntoView({block:'nearest',behavior:'smooth'});
 }
 async function poll(t,force=false){
@@ -1320,7 +1357,7 @@ function showPlayer(t){
   if(!j){output.append(p(t.error?'等待重新连接':'正在查找原任务…'));return;}
   if(j.storage_error)output.append(p('最新进度只保留在内存中。请保持启动窗口打开，恢复磁盘空间和写入权限后再核对原任务。','warn'));
   const hold=['unknown','paused'].includes(j.status),bad=j.status==='failed'||hold;
-  const msg=hosted(t)?(hold?'请核对 AutoDL 调用日志，结果链接有效期 24 小时。':''):
+  const msg=hosted(t)?(hold?'结果链接有效期 24 小时。':''):
     hold&&!j.released?'已暂停自动关机，请及时核对实例计费和远端队列。':'';
   if(j.hosted_quote)output.append(p('AutoDL 托管 · '+j.hosted_quote.resolution+' · '+priceText(j.hosted_quote)+
     (j.prompt_id?' · 任务 '+j.prompt_id:''),'callout'));
@@ -1329,6 +1366,11 @@ function showPlayer(t){
     for(let i=0;i<j.total;i++)bars.append(h('span',i<ready?'complete':i===ready&&!bad?'pending':''));
     output.append(bars,row(h('strong','',bad?'需要处理':'制作中'),small(ready+' / '+j.total+' 段已存')),
       p(j.message+(msg?' '+msg:''),bad?'warn':'note'));
+    if(hosted(t)&&hold){
+      const when=new Date((j.submit_started_at||j.started_at)*1000).toLocaleString('zh-CN',{hour12:false});
+      output.append(row(callLogs(),small((j.submit_started_at?'本段提交 ':'本地开始 ')+when)));
+      if(j.status==='unknown')output.append(p('找到记录时，用原任务编号续接。未找到时请先核对账户和账单，创建草稿不会提交，重新生成可能重复计费。','small'));
+    }
   }
   if(has){
     const dl=h('a','btn strong',icon('download'),score?'下载配乐版':chosen<0?'下载成片':'下载原片');
@@ -1563,7 +1605,7 @@ function guide(){
     h('h3','','1　添加角色'),p('在角色仓库填写名称、外形与动作特征，选一张最清楚的参考图。也可以仅用文字。按本次选图顺序标注图号。'),
     h('h3','','2　选择编剧'),p('可选本机编剧、兼容 OpenAI 的独立接口，或已运行实例中的备用编剧。角色图会在生成时发送给视频服务，编剧只读取文字与图号。'),
     button('打开编剧设置',openWriter,'outline','wand'),
-    h('h3','','3　选择生成方式'),p('本机有角色图时可选「租用实例」，按开机时间计费。希望按视频秒数计费时选「平台托管」，需单独配置令牌，传图还需图片链接或私有存储。切换服务会保留优化稿。'),
+    h('h3','','3　选择生成方式'),p('「租用实例」按开机时间计费。「平台托管」按视频秒数计费，需单独配置令牌，本机图可直传 AutoDL。切换服务会保留优化稿。'),
     button('如何使用托管',hostedGuide,'outline tiny','help'),
     h('pre','','本地或自管服务\nTSSL_COMFYUI_URL=http://127.0.0.1:8188\n\n或 AutoDL 应用实例\nTSSL_AUTODL_TOKEN\nTSSL_AUTODL_INSTANCE_UUID'),
     h('h3','','4　选择时长'),p('单片可按秒选择。故事能统一设置，也可逐段修改。'+

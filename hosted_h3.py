@@ -16,6 +16,7 @@ import requests
 import config
 from local_files import publish
 from module3_生成 import GenerationFailed, SubmissionUnknown
+from temp_media import InlineImage
 
 ROOT = "https://autodl.art/api/v1/comfyui/comfyui_workflow"
 TEXT = "minimax_h3_lightx2v_no_pic"
@@ -31,6 +32,9 @@ RATES = {"draft": ("480p", 3, 4), "standard": ("768p", 4, 5),
 STORAGE = ("ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY", "SECRET_KEY")
 ID = re.compile(r"[A-Za-z0-9_-]{8,128}")
 MAX_DOWNLOAD = 1024**3
+# Local memory/request budget only, not a claim about the upstream size limit.
+MAX_INLINE_BYTES = 24 * 1024**2
+LOCAL_UPLOADS = ("hosted_direct", "hosted_s3", "hosted_temp")
 _file_values = {}
 
 
@@ -64,7 +68,7 @@ def _limit():
 
 
 def capabilities():
-    return {"configured": bool(_env("TOKEN")), "rates": RATES, "limit_fen": _limit(), "temporary": True,
+    return {"configured": bool(_env("TOKEN")), "rates": RATES, "limit_fen": _limit(), "temporary": True, "inline": True,
             "storage": all(_env("S3_"+k) for k in STORAGE) and importlib.util.find_spec("boto3") is not None}
 
 
@@ -102,6 +106,8 @@ def quote(req, durations, n_images):
         raise ValueError("自动传图需要本地参考图、私有 S3 配置及 boto3")
     if req.video_backend == "hosted_temp" and not n_images:
         raise ValueError("临时传图需要本机图片，纯文字请选普通托管")
+    if req.video_backend == "hosted_direct" and not n_images:
+        raise ValueError("直传需要本机图片，纯文字请选普通托管")
     if req.quality in LARGE and (not n_images or req.aspect_ratio == "1:1"):
         raise ValueError("1080p 和 2K 托管需要 1–7 张图，只支持横屏或竖屏")
     if req.quality == "detail" and (not n_images or req.aspect_ratio == "1:1"):
@@ -125,7 +131,9 @@ def quote(req, durations, n_images):
 
 def validate_links(urls, expected):
     if len(urls) != expected:
-        raise ValueError(f"请按图号填写 {expected} 个已有的 HTTPS 图片链接，或选择私有存储自动传图")
+        if not expected:
+            raise ValueError("当前方式不接收额外的图片链接")
+        raise ValueError(f"请按图号填写 {expected} 个已有的 HTTPS 图片链接，或选择直接传给 AutoDL")
     for url in urls:
         validate_url(url)
 
@@ -136,14 +144,29 @@ def check_prompt(script, workflow):
         raise ValueError(f"托管提示词需在 1 至 {limit} 字符内，请精简后再试")
 
 
+def check_inline_size(images):
+    size = sum(map(len, images))
+    if size > MAX_INLINE_BYTES:
+        raise ValueError(f"图片编码后合计超过本机直传上限 {MAX_INLINE_BYTES/1024**2:g} MiB，请缩小图片。本段未提交。")
+    return size
+
+
 def payload(plan, script, duration, images, seed):
     check_prompt(script, plan["workflow"])
     if (not 1 <= duration <= 15 or len(images) > plan["slots"]
             or bool(images) != (plan["workflow"] != TEXT)):
         raise ValueError("托管工作流与分段时长或图片数不匹配")
+    # Raw strings, including user-supplied data: URLs, still go through HTTPS validation.
+    if any(isinstance(img, InlineImage) for img in images):
+        if not all(isinstance(img, InlineImage) for img in images):
+            raise ValueError("直传图片不能与外部链接混用")
+        check_inline_size(images)
+    else:
+        for url in images:
+            validate_url(url)
     return {"prompt": script, "duration": duration, "resolution": plan["resolution"],
             **({"mode": "高质模式"} if plan["workflow"] == DETAIL else {}),
-            "seed": seed % 2147483647, **{f"ref_image_{i}": validate_url(url) for i,url in enumerate(images)}}
+            "seed": seed % 2147483647, **{f"ref_image_{i}": img for i,img in enumerate(images)}}
 
 
 class PrivateMedia:
@@ -194,6 +217,42 @@ def _session():
     return s
 
 
+_REJECTIONS = {
+    400: "请核对图片和生成参数", 401: "请重新核对托管令牌",
+    402: "请核对账户可用余额", 403: "请核对令牌的 ComfyUI 分组及权限",
+    413: "请求体过大，请减小图片", 422: "请核对图片格式和生成参数",
+    429: "请求过于频繁，请先核对限流和调用日志",
+}
+
+
+def _response_hint(result):
+    """Classify upstream failures locally. Never echo a response, URL, credential or prompt."""
+    if not isinstance(result, dict):
+        return "返回结构异常"
+    data = result.get("data")
+    fields = [result.get(k) for k in ("code", "msg", "message", "error")]
+    if isinstance(data, dict):
+        fields.append(data.get("message"))
+    context = " ".join(v[:512] for v in fields if isinstance(v, str)).lower()
+    context = re.sub(r"(?:https?://|data:)\S+", "", context)
+    for pattern, label in (
+        ("余额|欠费|insufficient|balance|quota", "平台提示余额或配额问题"),
+        ("鉴权|令牌|权限|unauthorized|token|forbidden", "平台提示令牌或权限问题"),
+        ("限流|频繁|too many requests|rate.limit", "平台提示请求过于频繁"),
+        ("图片|下载|ref_image|base64|image|download", "平台提示图片格式或读取问题"),
+        ("参数|parameter|invalid.argument", "平台提示参数问题"),
+    ):
+        if re.search(pattern, context):
+            return label
+    return "平台未返回标准成功回执"
+
+
+def _uncertain(sending, reason):
+    if sending:
+        raise SubmissionUnknown(f"托管提交回执不明（{reason}）。已停止，请核对 AutoDL 调用日志，勿重复提交") from None
+    raise RuntimeError(f"托管查询暂时失败（{reason}），保留原任务编号，请稍后续接") from None
+
+
 def _request(path, body=None):
     token = _env("TOKEN")
     if not token:
@@ -204,19 +263,28 @@ def _request(path, body=None):
             with s.request("POST" if sending else "GET", ROOT + "/" + path,
                            headers={"Authorization":token}, json=body, allow_redirects=False,
                            timeout=(10, 60)) as r:
-                if r.status_code in (400,401,402,403,413,422,429):
-                    raise GenerationFailed(f"托管接口拒绝请求（HTTP {r.status_code}），请核对令牌分组、余额、频率及参数")
+                if r.status_code in _REJECTIONS:
+                    raise GenerationFailed(f"托管接口拒绝请求（HTTP {r.status_code}），{_REJECTIONS[r.status_code]}")
                 if r.status_code != 200:
-                    raise ValueError()
-                result = r.json()
+                    _uncertain(sending, f"HTTP {r.status_code}")
+                try:
+                    result = r.json()
+                except ValueError:
+                    _uncertain(sending, "HTTP 200，响应不是有效 JSON")
                 data = result.get("data") if isinstance(result, dict) else None
-                if str(result.get("code")).lower() != "success" or not isinstance(data, dict):
-                    raise ValueError()
+                if not isinstance(data, dict) or str(result.get("code")).lower() != "success":
+                    _uncertain(sending, "HTTP 200，" + _response_hint(result))
                 return data
-    except (requests.RequestException, ValueError, AttributeError):
-        if sending:
-            raise SubmissionUnknown("托管提交回执不明，已停止。请在 AutoDL 调用日志核对任务编号，勿重复提交") from None
-        raise RuntimeError("托管查询暂时失败，保留原任务编号，请稍后续接") from None
+    except requests.exceptions.ConnectTimeout:
+        _uncertain(sending, "连接超时")
+    except requests.Timeout:
+        _uncertain(sending, "等待响应超时")
+    except requests.exceptions.SSLError:
+        _uncertain(sending, "HTTPS 证书或握手错误")
+    except requests.ConnectionError:
+        _uncertain(sending, "网络连接中断")
+    except (requests.RequestException, ValueError):
+        _uncertain(sending, "请求或响应异常")
 
 
 def submit(workflow, body):
@@ -225,7 +293,7 @@ def submit(workflow, body):
     data = _request(workflow, body)
     task = data.get("task_id")
     if not isinstance(task, str) or not ID.fullmatch(task):
-        raise SubmissionUnknown("托管回执缺少有效任务号，请核对调用日志，勿重复提交")
+        _uncertain(True, "HTTP 200，缺少有效任务号")
     return task
 
 

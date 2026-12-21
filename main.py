@@ -105,7 +105,7 @@ def execute(args, client):
         fields.update(request_id=key, shutdown_after=backend == "classic", quality=args.quality)
         if backend != "classic":
             if backend == "hosted" and any(r.get("image") for r in fields["ref_images"]):
-                raise ValueError("已有图链请用工作台填写。命令行传图请选择 hosted_s3。")
+                raise ValueError("已有图链请用工作台填写。命令行传图请选择 hosted_direct 或 hosted_s3。")
             fields["video_backend"] = backend
             base += "hosted/"
         if args.story:
@@ -139,8 +139,8 @@ def arguments(argv=None):
     p.add_argument("--ratio", choices=["9:16", "16:9", "1:1"])
     p.add_argument("--quality", choices=["draft", "standard", "detail", "hd", "high"], default="standard",
                    help="托管多图可选 detail（1088p 增强）或 hd（1080p 极速）")
-    p.add_argument("--video-backend", choices=["classic", "hosted", "hosted_s3"], default="classic",
-                   help="生成服务。hosted 纯文字，hosted_s3 自动传图，均按秒收费")
+    p.add_argument("--video-backend", choices=["classic", "hosted", "hosted_direct", "hosted_s3"], default="classic",
+                   help="生成服务。hosted 纯文字，hosted_direct 直传 AutoDL，hosted_s3 私有存储，均按秒收费")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--write-only", action="store_true", help="仅编剧，外部模型可能收费")
     mode.add_argument("--generate", action="store_true", help="提交视频，必要时启动收费资源")
@@ -194,8 +194,8 @@ def arguments(argv=None):
         positions.add(position)
     if a.video_backend != "classic" and not a.generate:
         p.error("--video-backend 仅用于 --generate，续接使用原任务服务")
-    if a.quality in ("detail","hd") and a.video_backend != "hosted_s3":
-        p.error("增强和极速模式需要参考图，命令行请选择 hosted_s3")
+    if a.quality in ("detail","hd") and a.video_backend not in ("hosted_direct","hosted_s3"):
+        p.error("增强和极速模式需要参考图，命令行请选择 hosted_direct 或 hosted_s3")
     return a
 
 

@@ -44,7 +44,7 @@ import module2_提示词转换 as m2
 import module3_生成 as m3
 import module4_拼接 as module4
 import hosted_h3 as hosted
-from temp_media import TemporaryMedia
+from temp_media import DirectMedia, TemporaryMedia
 import character_lib as clib
 
 @asynccontextmanager
@@ -58,7 +58,7 @@ async def lifespan(app):
         watchdog.stop()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev.3", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev.4", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -259,7 +259,7 @@ class Inputs(BaseModel):
 
 
 class VideoRequest(Inputs):
-    video_backend: Literal["classic", "hosted", "hosted_s3", "hosted_temp"] = "classic"
+    video_backend: Literal["classic", "hosted", "hosted_direct", "hosted_s3", "hosted_temp"] = "classic"
     allow_public_upload: bool = Field(default=False, strict=True, exclude=True)
     # Temporary reference links are only passed to this worker, never serialized.
     hosted_urls: list[SecretStr] = Field(default_factory=list, exclude=True, max_length=9)
@@ -866,7 +866,7 @@ def _links(req, selected=None):
     mode = selected or req.transition
     if req.video_backend != "classic":
         slots = 7 if req.quality in hosted.LARGE else 9
-        can_frame = req.video_backend in ("hosted_s3", "hosted_temp") and sum(bool(r.get("image")) for r in req.ref_images) < slots
+        can_frame = req.video_backend in hosted.LOCAL_UPLOADS and sum(bool(r.get("image")) for r in req.ref_images) < slots
         if mode == "motion":
             raise ValueError("托管 API 不支持实例的运动与声音缓存")
         if mode == "frame" and not can_frame and req.continuity:
@@ -905,6 +905,35 @@ def _check_inputs(req):
     if "frame" in links and not m3.frame_available(len(paths)):
         raise ValueError("连续故事需要留出一个画面衔接图槽，请减少参考图或关闭尾帧衔接")
     return entries, paths
+
+
+def _prepare_media(media, paths, entries):
+    hashes = [entry["sha256"] for entry in entries if entry["picture"]]
+    keys = []
+    for path, digest in zip(paths, hashes, strict=True):
+        key = media.stage(path, digest)
+        keys.append(key)
+        if isinstance(key, hosted.InlineImage):
+            hosted.check_inline_size(keys)
+    return keys
+
+
+@app.post("/api/hosted/check-images")
+def check_direct_images(req: VideoRequest):
+    """Inspect local files only. No cloud requests, credentials, job or encoded data returned."""
+    if req.video_backend != "hosted_direct" or req.hosted_urls:
+        raise HTTPException(400, "本机检查仅接受直传参考图")
+    try:
+        entries, paths = _check_inputs(req)
+        if not paths:
+            raise ValueError("请先选择本机参考图")
+        if len(paths) > (7 if req.quality in hosted.LARGE else 9):
+            raise ValueError("所选画质的参考图数量超限，请减少图片")
+        images = _prepare_media(DirectMedia(), paths, entries)
+        return {"count": len(images), "inline_bytes": hosted.check_inline_size(images),
+                "limit_bytes": hosted.MAX_INLINE_BYTES}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, _error(exc) if isinstance(exc, ValueError) else "本机参考图无法读取") from None
 
 
 @app.post("/api/prompt/strengthen")
@@ -1391,12 +1420,15 @@ def _hosted_pipeline(job_id, job, urls):
                     raise ValueError("工作流、时长或估价发生变化，未提交新分段")
                 for k in range(i, total):
                     hosted.check_prompt(_hosted_script(job, k, len(local)), plan["workflow"])
-                if req.video_backend in ("hosted_s3", "hosted_temp"):
-                    public = req.video_backend == "hosted_temp"
-                    _save(job_id, status="uploading", message="正在向 tmpfiles.org 临时传图" if public else "正在向自有私有存储暂存参考图")
-                    media = TemporaryMedia() if public else hosted.PrivateMedia()
-                    hashes = [e["sha256"] for e in entries if e["picture"]]
-                    keys = [media.stage(f, digest) for f, digest in zip(local, hashes, strict=True)]
+                if req.video_backend in hosted.LOCAL_UPLOADS:
+                    factory, label = {
+                        "hosted_direct": (DirectMedia, "正在本机处理参考图，稍后随任务直传 AutoDL"),
+                        "hosted_temp": (TemporaryMedia, "正在向 tmpfiles.org 临时传图"),
+                        "hosted_s3": (hosted.PrivateMedia, "正在向自有私有存储暂存参考图"),
+                    }[req.video_backend]
+                    _save(job_id, status="uploading", message=label)
+                    media = factory()
+                    keys = _prepare_media(media, local, entries)
                 else:
                     hosted.validate_links(urls, len(local))
                 checked = True
@@ -1406,7 +1438,7 @@ def _hosted_pipeline(job_id, job, urls):
                 _save(job_id, status="uploading", message=f"正在准备第 {i} 段尾帧参考")
                 images.append(media.link(media.stage(module4.end_frame(paths[-1]))))
             body = hosted.payload(plan, script, job["plans"][i]["duration_sec"], images, job["seed"]+i)
-            _save(job_id, status="generating", submitting=True, current_prompt=script,
+            _save(job_id, status="generating", submitting=True, current_prompt=script, submit_started_at=time.time(),
                   message=f"正在提交托管任务 · 第 {i+1}/{total} 段")
             pid = hosted.submit(plan["workflow"], body)
             _save(job_id, observed=True, prompt_id=pid, prompt_ids=job["prompt_ids"]+[pid], submitting=False)

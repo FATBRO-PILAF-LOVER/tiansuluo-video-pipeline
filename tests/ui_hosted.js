@@ -38,7 +38,14 @@ const tick=setInterval(()=>{
     }else if(stage===1&&btn('使用')){
       btn('使用').click();
       check(!!btn('仅用角色描述'),'text-only role missing');
-      check(select('托管传图方式').value==='hosted_s3','private storage not preferred');
+      check(select('托管传图方式').value==='hosted_direct','direct transfer not preferred');
+      btn('一键成片').click();
+      check(id('modal').textContent.includes('直传 AutoDL'),'missing direct notice');
+      check(!id('modal').querySelector('input')&&!id('modal').textContent.includes('tmpfiles'),'direct upload requesting staging');
+      check(!!btn('开始生成'),'confirmation blocked on direct image');
+      fits();btn('取消').click();
+      set('托管传图方式','hosted_s3');
+      check(doc.body.textContent.includes('自己的私有存储'),'storage option missing');
       set('托管传图方式','hosted_temp');set('画质','hd');
       check(doc.body.textContent.includes('¥0.78'),'1080p price missing');
       set('画质','detail');

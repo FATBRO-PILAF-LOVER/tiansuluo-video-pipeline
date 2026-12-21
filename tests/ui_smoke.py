@@ -103,6 +103,15 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
     calls, results, unexpected, visits = [], [], [], []
     intercepted = []
     temp_calls = []
+    receipt = hosted == "receipt"
+    if receipt:
+        unknown = dict(job_id="f"*32, mode="single", status="unknown", total=1, started_at=1797816727,
+                       video_backend="hosted_temp", aspect_ratio="9:16", duration_sec=15, quality="standard",
+                       hosted_quote=dict(resolution="768p竖",seconds=15,low_fen=60,high_fen=75),
+                       theme="散步", title="散步", message="托管提交回执不明", submitting=True,
+                       ref_images=[dict(folder="阿圆",kind="char",image="portrait.png")],
+                       plans=[dict(script="保持原稿，走过雨后的桥",duration_sec=15)],
+                       segment_paths=[], clips=[], prompt_ids=[], prompt_id=None)
     finished = threading.Event()
     if playback:
         job = s._jobs[playback]
@@ -111,6 +120,8 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                 .replace("OFFSET", str(last)))
     elif board or hosted or prompt:
         file = "ui_prompt.js" if prompt else "ui_hosted.js" if hosted else "ui_storyboard.js"
+        if receipt:
+            file = "ui_receipt.js"
         script = Path(__file__).with_name(file).read_text(encoding="utf-8")
         html = PAGE.split("<script>")[0].replace("WIDTH", str(width)) + "<script>" + script + "</script>"
     else:
@@ -136,6 +147,9 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
             visits.append(path)
             if path == "/test":
                 return self.reply(html.encode(), "text/html;charset=utf-8")
+            if receipt and path in ("/api/jobs", "/api/generate/"+unknown["job_id"]):
+                response = {"jobs":[unknown]} if path == "/api/jobs" else unknown
+                return self.reply(json.dumps(response).encode(),"application/json")
             if board and path == "/board-fixture":
                 return self.reply(json.dumps(board).encode(), "application/json")
             if prompt and intercepted and path == "/api/generate/"+intercepted[0]["request_id"]:
@@ -166,7 +180,7 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                 if (hosted or prompt) and path == "/api/capabilities":
                     caps = r.json()
                     caps.update(video="unconfigured",writer={"configured":True,"provider":"local","label":"本机编剧"})
-                    caps["hosted"].update(configured=False,storage=False)
+                    caps["hosted"].update(configured=receipt,storage=False)
                     if prompt:
                         caps.update(video="autodl",max_hourly=3)
                     return self.reply(json.dumps(caps).encode(),"application/json")
@@ -204,6 +218,9 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
             if (hosted or prompt) and self.path == "/api/hosted/reload":
                 cfg = dict(s.hosted.capabilities(), configured=True, storage=True)
                 return self.reply(json.dumps(cfg).encode(), "application/json")
+            if receipt and self.path == "/api/hosted/check-images":
+                response = case.api.post(self.path,json=json.loads(data))
+                return self.reply(response.content,"application/json",response.status_code)
             if hosted and self.path == "/api/hosted/generate" and json.loads(data)["video_backend"]=="hosted_temp":
                 temp_calls.append(json.loads(data))
                 return self.reply(b'{"detail":"temporary blocked"}', "application/json", 400)
@@ -238,7 +255,9 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                        "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
                        "--disable-extensions", "--disable-sync", "--disable-component-update", "--disable-gpu",
                        "--no-proxy-server", "--user-data-dir="+str(Path(profile)/f"profile-{attempt}"),
-                       f"--window-size={max(width+20,590)},940", "--virtual-time-budget=9000",
+                       f"--window-size={max(width+20,590)},940",
+                       # Allow enough virtual time for iframe reloads and local FFmpeg preflight.
+                       "--virtual-time-budget=18000" if board or receipt else "--virtual-time-budget=9000",
                        "--screenshot="+str(png), f"http://127.0.0.1:{http.server_port}/test"]
                 p = subprocess.run(cmd, capture_output=True, check=True, timeout=40,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -277,6 +296,20 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
         case.assertNotIn("video_backend", intercepted[0])
         print("PASS", width, "px optimized prompt retained across service changes and displayed during boot")
         return
+    if receipt:
+        case.assertFalse(temp_calls or calls)
+        case.assertEqual(len(intercepted),1)
+        sent=intercepted[0]
+        case.assertNotEqual(sent["request_id"],unknown["job_id"])
+        case.assertEqual(sent["video_backend"],"hosted_direct")
+        case.assertEqual(sent["script"],unknown["plans"][0]["script"])
+        for field in ("ref_images","aspect_ratio","duration_sec","quality","theme"):
+            case.assertEqual(sent[field],unknown[field])
+        case.assertNotIn("hosted_urls",sent)
+        case.assertNotIn("allow_public_upload",sent)
+        case.assertFalse(sent["shutdown_after"])
+        print("PASS",width,"px unknown receipt, original preserved, copy without sending, explicit direct confirmation (blocked)")
+        return
     if hosted:
         case.assertEqual(len(temp_calls),1)
         case.assertTrue(temp_calls[0]["allow_public_upload"])
@@ -292,7 +325,7 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
         case.assertNotIn("hosted_urls",second)
         case.assertEqual((second["count"],second["seconds"],second["long_story"]),(6,10,True))
         case.assertEqual(second["transition"],"auto")
-        print("PASS",width,"px public consent, 1088p/1080p, link privacy, 2K guard, S3 continuity, retrieve only (blocked)")
+        print("PASS",width,"px direct default, public consent, 1088p/1080p, link privacy, 2K guard, S3 continuity, retrieve only (blocked)")
         return
     if board:
         case.assertEqual(len(calls), 5)
@@ -375,6 +408,7 @@ def main():
             for width in (390,1280):
                 dest=args.preview_dir.resolve()/f"hosted-{width}.png" if args.preview_dir else None
                 run(case,args.browser,width,snapshot=dest,hosted=True)
+                run(case,args.browser,width,hosted="receipt")
                 run(case,args.browser,width,prompt=True)
     finally:
         case.doCleanups()

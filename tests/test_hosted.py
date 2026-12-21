@@ -1,4 +1,5 @@
 """Hosted H3 protocol tests. No paid service, user credentials or uploads."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 import socket
 from urllib.parse import urlsplit, parse_qs
 
-from tests.support import Isolated, config, film, planner, requests, s, sample, video
+from tests.support import Isolated, config, film, media, planner, requests, s, sample, video
 import hosted_h3 as h
 import temp_media
 import main
@@ -225,6 +226,8 @@ class Hosted(Isolated):
         self.fault="lost"
         unknown=self.run_one("unknown")
         self.assertNotIn(self.marker,unknown["message"])
+        self.assertIn("等待响应超时", unknown["message"])
+        self.assertGreaterEqual(unknown["submit_started_at"], unknown["started_at"])
         self.assertFalse(unknown["can_retry_start"])
         self.reload()
         self.assertEqual(self.resume().status_code,409)
@@ -303,6 +306,137 @@ class Hosted(Isolated):
         self.assertFalse(self.run_one("failed")["can_retry_start"])
         self.assertEqual(self.api.post(f"/api/generate/{self.key}/retry-start").status_code,409)
         self.assertEqual(len(self.posts),1)
+
+    def test_diagnostics_do_not_expose_provider_response_or_retry(self):
+        cases = [
+            (Reply(status=502), "HTTP 502"), (Reply(status=307), "HTTP 307"),
+            (Reply(), "平台未返回标准成功回执"), (Reply({}), "缺少有效任务号"),
+            (requests.exceptions.SSLError(self.marker), "HTTPS"),
+            (requests.ConnectionError(self.marker), "网络连接中断"),
+            (requests.ConnectTimeout(self.marker), "连接超时"),
+        ]
+        for msg, expected in (("invalid ref_image_0", "图片格式"), ("余额不足", "余额"),
+                              ("invalid token", "令牌"), ("rate limit", "频繁"), ("参数", "参数")):
+            reply = Reply()
+            reply.json = lambda msg=msg: {"code":"Fail","msg":msg+" "+self.image+" fake-hosted"}
+            cases.append((reply, expected))
+        invalid = Reply()
+        invalid.json = lambda: json.loads(self.marker)
+        cases.append((invalid, "有效 JSON"))
+        for result, expected in cases:
+            with self.subTest(expected=expected), patch.object(requests.Session,"request",side_effect=[result]) as send:
+                with self.assertRaises(video.SubmissionUnknown) as err:
+                    h.submit(h.U24,{})
+                send.assert_called_once()
+                self.assertIn(expected,str(err.exception))
+                self.assertNotIn(self.marker,str(err.exception))
+                self.assertNotIn("fake-hosted",str(err.exception))
+        for status in (400,401,402,403,413,422,429):
+            with patch.object(requests.Session,"request",return_value=Reply(status=status)) as send:
+                with self.assertRaisesRegex(video.GenerationFailed, f"HTTP {status}"):
+                    h.submit(h.U24,{})
+                send.assert_called_once()
+
+    def local_images(self):
+        ref = self.actor()
+        pose = Path(config.CHARACTER_LIB_DIR)/ref["folder"]/ref["image"]
+        pose.write_bytes(Path(media.end_frame(str(self.root/"shot.mp4"))).read_bytes())
+        sample(self.root/"red.mp4","red")
+        scene = Path(config.UPLOAD_DIR)/"scene.png"
+        scene.write_bytes(Path(media.end_frame(str(self.root/"red.mp4"))).read_bytes())
+        return [ref, {"image":scene.name,"kind":"env"}], [pose,scene]
+
+    def test_direct_two_images_never_go_to_storage_or_checkpoint(self):
+        self.swap(s, "TemporaryMedia", self.forbidden)
+        self.swap(h, "PrivateMedia", self.forbidden)
+        refs, files = self.local_images()
+        args = dict(ref_images=refs, video_backend="hosted_direct",duration_sec=15)
+        self.assertTrue(self.api.get("/api/capabilities").json()["hosted"]["inline"])
+        preview=self.api.post("/api/prompt/preview",json={**self.payload,**args})
+        self.assertEqual(preview.status_code,200,preview.text)
+        self.assertFalse(self.posts)
+        done=self.run_one(**args)
+        self.assertEqual((done["hosted_quote"]["low_fen"],done["hosted_quote"]["high_fen"]),(60,75))
+        self.assertEqual(len(self.posts),1)
+        workflow, body=self.posts[0]
+        self.assertEqual((workflow,body["duration"],body["resolution"]),(h.U24,15,"768p竖"))
+        self.assertIn("<Picture 1>",body["prompt"])
+        self.assertIn("<Picture 2>",body["prompt"])
+        sent=json.loads(json.dumps(body))
+        for index,path in enumerate(files):
+            prefix, value=sent[f"ref_image_{index}"].split(",",1)
+            self.assertEqual(prefix,"data:image/png;base64")
+            self.assertEqual(base64.b64decode(value,validate=True),temp_media.clean_png(path))
+            for text in (s._checkpoint(self.key).read_text("utf8"),json.dumps(done),
+                         self.api.get("/api/jobs").text,repr(body)):
+                self.assertNotIn(value,text)
+        self.reload()
+        self.run_one(**args)
+        self.assertEqual(len(self.posts),1)
+
+    def test_local_image_check_no_token_no_writes_no_cloud(self):
+        refs, files=self.local_images()
+        self.swap(requests.Session,"request",self.forbidden)
+        self.swap(s,"TemporaryMedia",self.forbidden)
+        self.swap(h,"PrivateMedia",self.forbidden)
+        os.environ.pop("TSSL_HOSTED_TOKEN")
+        args=dict(video_backend="hosted_direct",ref_images=refs)
+        route="/api/hosted/check-images"
+        r=self.api.post(route,json=args)
+        self.assertEqual(r.status_code,200,r.text)
+        size=sum(len(temp_media.DirectMedia().stage(path)) for path in files)
+        self.assertEqual(r.json(),{"count":2,"inline_bytes":size,"limit_bytes":h.MAX_INLINE_BYTES})
+        for change in ({"ref_images":[]},{"video_backend":"hosted_temp"},{"cast_id":"stale"},{"hosted_urls":[self.image]}):
+            r=self.api.post(route,json={**args,**change})
+            self.assertEqual(r.status_code,400)
+            self.assertNotIn(self.marker,r.text)
+        files[0].write_bytes(b"not a png")
+        self.assertEqual(self.api.post(route,json=args).status_code,400)
+        self.assertFalse(s._jobs or list(Path(config.LOGS_DIR).glob("job_*")))
+
+    def test_direct_story_reconnect_persists_only_task_ids_and_reuses_tail_frame(self):
+        refs,_ = self.local_images()
+        self.fault="second"
+        self.swap(config, "POLL_TIMEOUT_SEC",.03)
+        response = self.story(ref_images=refs[:1],video_backend="hosted_direct")
+        self.assertEqual(response.status_code,200,response.text)
+        job=self.wait_job(self.key,"paused")
+        self.assertEqual(job["prompt_id"],"remote-02")
+        self.assertEqual(len(self.posts),2)
+        self.assertNotIn("base64",s._checkpoint(self.key).read_text("utf8"))
+        self.reload()
+        self.fault=""
+        self.assertEqual(self.resume().status_code,200)
+        job=self.wait_job(self.key,"done")
+        self.assertEqual(job["links"],["cut","frame","frame"])
+        self.assertEqual(job["prompt_ids"],["remote-01","remote-02","remote-03"])
+        self.assertEqual(len(self.posts),3)
+        self.assertNotIn("ref_image_1",self.posts[0][1])
+        for _,body in self.posts[1:]:
+            self.assertEqual(body["ref_image_0"],self.posts[0][1]["ref_image_0"])
+            self.assertTrue(body["ref_image_1"].startswith("data:image/png;base64,"))
+            self.assertIn("<Picture 2>",body["prompt"])
+        self.assertEqual(job["media"]["frames"],36)
+
+    def test_direct_upload_stops_locally_on_invalid_input_or_size(self):
+        refs, files = self.local_images()
+        for changes in (dict(ref_images=[]),dict(hosted_urls=[self.image])):
+            request={**self.payload,"video_backend":"hosted_direct","ref_images":refs,**changes}
+            self.assertEqual(self.api.post("/api/hosted/generate",json=request).status_code,400)
+        local=temp_media.DirectMedia()
+        with self.assertRaisesRegex(ValueError,"已变更"):
+            local.stage(files[0],"0"*64)
+        uri=local.stage(files[0])
+        with self.assertRaises(ValueError):
+            h.validate_links([str(uri)],1)
+        for images in ([str(uri)],[uri,self.image]):
+            with self.assertRaises(ValueError):
+                h.payload({"slots":9,"workflow":h.U24,"resolution":"480p竖"},"test",1,images,1)
+        self.swap(h,"MAX_INLINE_BYTES",len(uri)+1)
+        job=self.run_one("failed",ref_images=refs,video_backend="hosted_direct")
+        self.assertIn("直传上限",job["message"])
+        self.assertFalse(job.get("submitting"))
+        self.assertFalse(self.posts or self.reads or self.downloads)
 
     def test_public_upload_needs_fresh_consent_and_is_not_saved(self):
         ref = self.actor()

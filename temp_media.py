@@ -1,4 +1,5 @@
-"""Optional short-lived PUBLIC staging for hosted references. Never send account credentials."""
+"""Prepare local references for AutoDL or explicitly approved public staging."""
+import base64
 import hashlib
 from html.parser import HTMLParser
 import re
@@ -19,7 +20,7 @@ def clean_png(filename, expected_hash=None):
     """Read only the selected local still. Re-encode without EXIF, names or private metadata."""
     path = Path(filename)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
-        raise ValueError("临时传图仅支持 32 MB 内的本机图片")
+        raise ValueError("传图仅支持 32 MB 内的本机图片")
     data = path.read_bytes()
     if expected_hash and hashlib.sha256(data).hexdigest() != expected_hash:
         raise ValueError("参考图已变更，未提交")
@@ -37,6 +38,23 @@ def clean_png(filename, expected_hash=None):
     if not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) > MAX_BYTES:
         raise ValueError("图片转存失败或超出 32 MB，请减小图片")
     return png
+
+
+class InlineImage(str):
+    """Created locally from decoded pixels only. Never persist the encoded value."""
+    def __repr__(self):
+        return "<AutoDL inline PNG>"
+
+
+class DirectMedia:
+    """No network here. The only transfer is the normal workflow submission."""
+    def stage(self, filename, expected_hash=None):
+        png = clean_png(filename, expected_hash)
+        return InlineImage("data:image/png;base64," + base64.b64encode(png).decode("ascii"))
+
+    @staticmethod
+    def link(key):
+        return key
 
 
 def _session():
