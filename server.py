@@ -44,7 +44,8 @@ import module2_提示词转换 as m2
 import module3_生成 as m3
 import module4_拼接 as module4
 import hosted_h3 as hosted
-from temp_media import DirectMedia, TemporaryMedia
+import libtv
+from temp_media import DirectMedia, TemporaryMedia, clean_png
 import character_lib as clib
 
 @asynccontextmanager
@@ -58,7 +59,7 @@ async def lifespan(app):
         watchdog.stop()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev.4", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev.5", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -259,7 +260,9 @@ class Inputs(BaseModel):
 
 
 class VideoRequest(Inputs):
-    video_backend: Literal["classic", "hosted", "hosted_direct", "hosted_s3", "hosted_temp"] = "classic"
+    video_backend: Literal["classic", "hosted", "hosted_direct", "hosted_s3", "hosted_temp", "libtv"] = "classic"
+    libtv_project: str = Field(default="", max_length=128)
+    confirm_libtv: bool = Field(default=False, strict=True, exclude=True)
     allow_public_upload: bool = Field(default=False, strict=True, exclude=True)
     # Temporary reference links are only passed to this worker, never serialized.
     hosted_urls: list[SecretStr] = Field(default_factory=list, exclude=True, max_length=9)
@@ -613,7 +616,7 @@ def _error(exc):
 
 @app.get("/api/capabilities")
 def capabilities():
-    return {"version": app.version, "writer": writer.status(), "hosted": hosted.capabilities(),
+    return {"version": app.version, "writer": writer.status(), "hosted": hosted.capabilities(), "libtv": libtv.capabilities(),
             "video": "direct" if config.COMFYUI_BASE_URL else ("autodl" if ac.TOKEN else "unconfigured"),
             "max_seconds": config.TOTAL_DURATION_MAX,
             "min_story_seconds": config.STORY_SEGMENT_DURATION_MIN,
@@ -625,6 +628,22 @@ def capabilities():
             "profile": profiles.selected(), "motion": profiles.selected() == "h3",
             "writer_setup": _installer.snapshot(),
             "frame": m3.frame_available(0), "max_hourly": ac.max_hourly() if ac.TOKEN and not config.COMFYUI_BASE_URL else None}
+
+
+@app.post("/api/libtv/login")
+def libtv_login():
+    try:
+        return libtv.login()
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from None
+
+
+@app.post("/api/libtv/projects")
+def libtv_projects():
+    try:
+        return {"projects":libtv.projects(), **libtv.capabilities()}
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from None
 
 
 @app.post("/api/hosted/reload")
@@ -1012,7 +1031,9 @@ def _restore_jobs():
         try:
             job = json.loads(path.read_text(encoding="utf8"))
             if job["status"] not in ("failed", "done", "paused", "unknown"):
-                if job.get("prompt_id") or (_has_new_clips(job) and not job.get("submitting")):
+                if job.get("libtv_nodes"):
+                    job.update(status="paused", message="服务已重启，请核对 LibTV 画布。只能取回，不会重复创建节点。")
+                elif job.get("prompt_id") or (_has_new_clips(job) and not job.get("submitting")):
                     job.update(status="paused", message="服务已重启，可继续取回原任务")
                 elif job.get("submitting"):
                     history = "AutoDL 托管调用日志" if _is_hosted(job) else "原实例队列和历史"
@@ -1039,7 +1060,7 @@ def _launch(job_id, urls=()):
             watchdog.job_finished()
         job = _jobs[job_id]
         status = "unknown" if job.get("submitting") else (
-            "paused" if job.get("prompt_id") or _has_new_clips(job) else "failed")
+            "paused" if job.get("prompt_id") or job.get("libtv_nodes") or _has_new_clips(job) else "failed")
         _record_outcome(job_id, status=status, message="后台线程启动失败")
         raise
 
@@ -1122,16 +1143,22 @@ def _enqueue(req, story):
                                  if req.auto_plan else [x["duration_sec"] for x in req.segments[req.reuse_count:]])
                 else:
                     durations = [req.duration_sec] * len(themes)
-                quote = hosted.quote(req, durations, len(paths))
-                hosted.validate_links(urls, len(paths) if req.video_backend == "hosted" else 0)
-                profile_hash = quote["workflow"]
+                if req.video_backend == "libtv":
+                    if not req.confirm_libtv:
+                        raise ValueError("请确认发送到指定 LibTV 画布。")
+                    libtv.validate(req, durations)
+                    profile_hash = libtv.MODEL_KEY
+                else:
+                    quote = hosted.quote(req, durations, len(paths))
+                    hosted.validate_links(urls, len(paths) if req.video_backend == "hosted" else 0)
+                    profile_hash = quote["workflow"]
             elif not config.COMFYUI_BASE_URL and not ac.TOKEN:
                 raise ValueError("请先设置 TSSL_COMFYUI_URL 或 AutoDL 凭据，再提交视频")
             will_write = req.auto_plan if story else not req.script.strip()
             if will_write and _installer.busy():
                 raise ValueError("本机编剧正在安装，未启动算力。请等安装完成后再试。")
             if will_write and (not writer.status()["configured"] or
-                               ((config.COMFYUI_BASE_URL or quote) and writer.provider() == "autodl")):
+                               ((config.COMFYUI_BASE_URL or req.video_backend != "classic") and writer.provider() == "autodl")):
                 raise ValueError("请配置本机编剧或独立编剧接口，单段可用原文直接生成")
         except (ValueError, FileNotFoundError) as e:
             raise HTTPException(400, str(e)) from e
@@ -1143,7 +1170,8 @@ def _enqueue(req, story):
         _save(job_id, status="queued", request=body, mode="story" if story else "single", display_title=title,
               total=len(themes), themes=themes, started_at=time.time(), message="已排队",
               cast=entries, plans=[], seed=secrets.randbits(48), clips=previous_clips,
-              workflow="hosted" if quote else profiles.selected(), workflow_id=profile_hash, hosted_quote=quote,
+              workflow="libtv" if req.video_backend=="libtv" else ("hosted" if quote else profiles.selected()),
+              workflow_id=profile_hash, hosted_quote=quote,
               subs=subs, segment_paths=previous_paths, prompt_ids=[],
               prompt_id=None, output_path=None)
         _launch(job_id, urls)
@@ -1194,6 +1222,13 @@ def resume(job_id: str, recovery: Recovery | None = None):
     with watchdog._lock, _jobs_lock:
         job = _jobs.get(job_id)
         if job and _is_hosted(job):
+            if job["request"]["video_backend"]=="libtv":
+                if (job["status"] not in ("paused","unknown") or not job.get("libtv_nodes")
+                        or not recovery.retrieve_only or urls or recovery.task_id or recovery.allow_public_upload):
+                    raise HTTPException(409,"LibTV 仅支持从原画布取回已完成的节点。")
+                _save(job_id,status="queued",message="正在取回 LibTV 成片",retrieve_only=True)
+                _launch(job_id)
+                return {"job_id":job_id}
             if job["status"] not in ("paused", "unknown"):
                 raise HTTPException(409, "托管任务正在处理或已结束")
             if (job["status"] == "unknown") != bool(recovery.task_id):
@@ -1284,12 +1319,16 @@ def release(job_id: str):
 def _worker(job_id, urls=()):
     job = _jobs[job_id]
     try:
-        if _is_hosted(job):
+        if job.get("request", {}).get("video_backend")=="libtv":
+            _libtv_pipeline(job_id,job)
+        elif _is_hosted(job):
             _hosted_pipeline(job_id, job, urls)
         else:
             _pipeline(job_id, job)
     except Exception as e:
-        if isinstance(e, m3.SubmissionUnknown) or (job.get("submitting") and not isinstance(e, m3.GenerationFailed)):
+        if job.get("libtv_nodes"):
+            status = "paused"
+        elif isinstance(e, m3.SubmissionUnknown) or (job.get("submitting") and not isinstance(e, m3.GenerationFailed)):
             status = "unknown"
         elif not isinstance(e, m3.GenerationFailed) and (
                 job.get("prompt_id") or _has_new_clips(job)):
@@ -1385,6 +1424,51 @@ def _resume_url(uid, job):
 
 def _url_hash(url):
     return hashlib.sha256(url.rstrip("/").encode()).hexdigest()
+
+
+def _libtv_pipeline(job_id, job):
+    """Create canvas drafts once. Every resume is a download-only operation."""
+    story = job["mode"]=="story"
+    req = (StoryGenerateRequest if story else GenerateRequest)(**job["request"])
+    project = req.libtv_project
+    paths = list(job["segment_paths"])
+    start = getattr(req,"reuse_count",0)
+    if job.get("retrieve_only"):
+        for i in range(len(paths),job["total"]):
+            name = job["libtv_nodes"][i-start]
+            dest = str(Path(config.OUTPUTS_DIR)/f"{job_id}_seg{i+1:02d}.mp4")
+            _save(job_id,status="downloading",message=f"正在取回 LibTV 节点 {name}",
+                  current_prompt=libtv.prompt(job["plans"][i]["script"]))
+            libtv.download(project,name,dest)
+            _store_clip(job_id,job,i,name,dest,paths)
+        _finish_video(job_id,job,req,paths)
+        return
+    if job.get("libtv_nodes"):
+        raise ValueError("请在 LibTV 核对原节点，不会重复创建。")
+    if (req.auto_plan if story else not req.script.strip()) and writer.provider()=="autodl":
+        raise ValueError("LibTV 请使用本机或独立编剧。")
+    _make_plans(job_id,job,req,job["cast"])
+    entries, local = _check_inputs(req)
+    if entries != job["cast"]:
+        raise ValueError("角色或参考图已变更，未上传。")
+    plans = job["plans"][start:]
+    if any(len(libtv.prompt(p["script"]).encode("utf-16-le")) > 56000 for p in plans):
+        raise ValueError("单段提示词超出命令行长度限制，请缩短后再试。")
+    _save(job_id,status="uploading",message="正在核对 LibTV 项目和模型规格")
+    libtv.preflight(project,req.quality,req.aspect_ratio,[p["duration_sec"] for p in plans],len(local))
+    prefix = "TSSL-"+job_id[:12]
+    refs = [f"{prefix}-img{n+1}" for n in range(len(local))]
+    nodes = [f"{prefix}-shot{n+1:02d}" for n in range(start,job["total"])]
+    _save(job_id,libtv_nodes=nodes,links=_links(req),libtv_prepared=0)
+    hashes = [e["sha256"] for e in entries if e["picture"]]
+    for n,(path,digest) in enumerate(zip(local,hashes,strict=True)):
+        _save(job_id,message=f"正在发送参考图 {n+1}/{len(local)} 到 LibTV")
+        libtv.upload(project,refs[n],clean_png(path,digest),n)
+    for n,plan in enumerate(plans):
+        _save(job_id,message=f"正在创建 LibTV 草稿 {n+1}/{len(plans)}",current_prompt=libtv.prompt(plan["script"]))
+        libtv.create(project,nodes[n],refs,plan["script"],plan["duration_sec"],req.aspect_ratio,req.quality,n)
+        _save(job_id,libtv_prepared=n+1)
+    _save(job_id,status="paused",message="草稿已送达。请在 LibTV 核对画面、连线和费用，生成完成后回这里取回。")
 
 
 def _hosted_pipeline(job_id, job, urls):
@@ -1593,7 +1677,7 @@ def job_history():
         rows = sorted(_jobs.items(), key=lambda pair: pair[1].get("started_at", 0), reverse=True)
         return {"jobs": [{
             "job_id": key, "status": job["status"], "mode": job["mode"],
-            "hosted_quote": job.get("hosted_quote"),
+            "hosted_quote": job.get("hosted_quote"), "libtv": job["request"].get("video_backend")=="libtv",
             "started_at": job["started_at"], "total": job["total"],
             "completed": len(job.get("segment_paths", [])), "media": job.get("media"),
             "soundtrack_count": len(job.get("soundtracks", [])),

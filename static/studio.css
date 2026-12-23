@@ -129,6 +129,8 @@ textarea.idea,.idea:focus{padding:0;border:0!important;box-shadow:none!important
 .service select{font-size:13px;min-width:0;width:auto;max-width:100%;height:34px;padding:4px 8px}
 .service strong{font-variant-numeric:tabular-nums;color:#315d42}
 .routes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.routes.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(max-width:620px){.routes.three{grid-template-columns:repeat(2,minmax(0,1fr))}.routes.three .route:last-child{grid-column:1/-1}.routes.three .route:last-child>span{grid-template-columns:auto 1fr;align-items:center;gap:4px 10px}.routes.three .route:last-child .availability{grid-column:1/-1}}
 .route{position:relative;display:block;text-align:left;border:1px solid #dbe1da;background:white;padding:11px 12px;min-width:0}
 .route>span{display:grid;gap:3px}
 .route b{font-size:15px;padding-right:16px}

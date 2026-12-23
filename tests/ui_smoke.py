@@ -93,6 +93,25 @@ const tick=setInterval(()=>{
    if(!doc.body.textContent.includes('10 秒预估'))return report('comparison lost timing');
    if(doc.querySelector('[data-route="hosted"]')?.ariaPressed!=='true')return report('comparison lost backend');
    if(get('idea').value!=='演示')return report('comparison lost outline');
+   step++;get('history').click();
+ }else if(step===7&&btn('打开')){step++;btn('打开').click();}
+ else if(step===8&&btn('清空并返回')){
+   if(!btn('修改创意'))return report('missing original revise');
+   btn('清空并返回').click();
+   if(!get('modal').textContent.includes('作品记录'))return report('preservation notice missing');
+   btn('取消').click();
+   if(!btn('清空并返回')||!doc.querySelector('video'))return report('cancel changed job');
+   btn('清空并返回').click();btn('确认清空并返回').click();
+   if(get('idea')?.value!==''||get('singleSeconds')?.value!=='6'||doc.querySelector('video'))return report('draft not reset');
+   if(frame.contentWindow.localStorage.getItem('tssl.job.0'))return report('old job binding persisted');
+   btn('草稿 2').click();
+   if(get('idea')?.value!=='演示')return report('other draft changed');
+   btn('草稿 1').click();
+   step++;get('history').click();
+ }else if(step===9&&btn('打开')){step++;btn('打开').click();}
+ else if(step===10&&btn('修改创意')&&v){
+   btn('修改创意').click();
+   if(get('idea')?.value!=='演示'||!btn('导出分镜'))return report('revise lost storyboard');
    report('ok');
  }else if(v?.error)report('playback error '+v.error.code);
 },100);
@@ -103,6 +122,7 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
     calls, results, unexpected, visits = [], [], [], []
     intercepted = []
     temp_calls = []
+    canvas_calls = []
     receipt = hosted == "receipt"
     if receipt:
         unknown = dict(job_id="f"*32, mode="single", status="unknown", total=1, started_at=1797816727,
@@ -181,6 +201,7 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                     caps = r.json()
                     caps.update(video="unconfigured",writer={"configured":True,"provider":"local","label":"本机编剧"})
                     caps["hosted"].update(configured=receipt,storage=False)
+                    caps["libtv"]=dict(installed=True,signed_in=True,model="Seedance 2.6 Flash")
                     if prompt:
                         caps.update(video="autodl",max_hourly=3)
                     return self.reply(json.dumps(caps).encode(),"application/json")
@@ -221,6 +242,9 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
             if receipt and self.path == "/api/hosted/check-images":
                 response = case.api.post(self.path,json=json.loads(data))
                 return self.reply(response.content,"application/json",response.status_code)
+            if hosted and self.path == "/api/hosted/generate" and json.loads(data)["video_backend"]=="libtv":
+                canvas_calls.append(json.loads(data))
+                return self.reply(b'{"detail":"canvas offline"}', "application/json", 400)
             if hosted and self.path == "/api/hosted/generate" and json.loads(data)["video_backend"]=="hosted_temp":
                 temp_calls.append(json.loads(data))
                 return self.reply(b'{"detail":"temporary blocked"}', "application/json", 400)
@@ -257,11 +281,15 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                        "--no-proxy-server", "--user-data-dir="+str(Path(profile)/f"profile-{attempt}"),
                        f"--window-size={max(width+20,590)},940",
                        # Allow enough virtual time for iframe reloads and local FFmpeg preflight.
-                       "--virtual-time-budget=18000" if board or receipt else "--virtual-time-budget=9000",
+                       "--virtual-time-budget=18000" if board or hosted or playback else "--virtual-time-budget=9000",
                        "--screenshot="+str(png), f"http://127.0.0.1:{http.server_port}/test"]
                 p = subprocess.run(cmd, capture_output=True, check=True, timeout=40,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                if finished.wait(8) or visits or calls or unexpected or png.exists():
+                # The launcher can exit before Edge finishes the iframe reload. Keep
+                # serving the original run while it is active, without resubmitting.
+                if not finished.wait(8) and visits and not png.exists():
+                    finished.wait(32)
+                if finished.is_set() or visits or calls or unexpected or png.exists():
                     break
                 if not attempt:
                     print("Browser exited before navigation, retrying once with an empty profile")
@@ -311,6 +339,11 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
         print("PASS",width,"px unknown receipt, original preserved, copy without sending, explicit direct confirmation (blocked)")
         return
     if hosted:
+        case.assertEqual(len(canvas_calls),1)
+        case.assertEqual(canvas_calls[0]["libtv_project"],"demo-project")
+        case.assertIs(canvas_calls[0]["confirm_libtv"],True)
+        case.assertFalse(canvas_calls[0]["shutdown_after"])
+        case.assertNotIn("hosted_urls",canvas_calls[0])
         case.assertEqual(len(temp_calls),1)
         case.assertTrue(temp_calls[0]["allow_public_upload"])
         case.assertEqual(temp_calls[0]["quality"],"detail")
