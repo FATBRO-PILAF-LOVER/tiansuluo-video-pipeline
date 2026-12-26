@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 from typing import Literal
 from contextlib import asynccontextmanager
+from concurrent.futures import Future
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, JSONResponse
@@ -45,6 +46,7 @@ import module3_生成 as m3
 import module4_拼接 as module4
 import hosted_h3 as hosted
 import libtv
+from live_progress import Progress
 from temp_media import DirectMedia, TemporaryMedia, clean_png
 import character_lib as clib
 
@@ -57,9 +59,10 @@ async def lifespan(app):
         yield
     finally:
         watchdog.stop()
+        writer.shutdown_local()
 
 
-app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev.5", lifespan=lifespan)
+app = FastAPI(title="天素罗视频流水线", version="2.0.0-rc.8-dev.6", lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=[
     host.strip() for host in os.getenv("TSSL_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
     if host.strip()
@@ -90,6 +93,7 @@ _installer = WriterInstaller()
 _postproduction = threading.Lock()
 _jobs_lock = threading.RLock()
 _jobs = {}
+_progress = Progress()
 _active_instance_uuid = None
 _owned = False
 _pending = False
@@ -262,6 +266,7 @@ class Inputs(BaseModel):
 class VideoRequest(Inputs):
     video_backend: Literal["classic", "hosted", "hosted_direct", "hosted_s3", "hosted_temp", "libtv"] = "classic"
     libtv_project: str = Field(default="", max_length=128)
+    libtv_model: str = Field(default=libtv.MODEL_KEY, max_length=64)
     confirm_libtv: bool = Field(default=False, strict=True, exclude=True)
     allow_public_upload: bool = Field(default=False, strict=True, exclude=True)
     # Temporary reference links are only passed to this worker, never serialized.
@@ -343,12 +348,33 @@ def _save_upload(file, destination, audio=False):
         out.write(data)
 
 
-def _instance_status(client, uuid_):
-    """查实例状态，容错返回字符串。"""
+_pool_lock = threading.Lock()
+_pool_reads = {}
+
+
+def _read_pool(initial):
+    """Share identical, in-flight dashboard reads only. Never cache power decisions."""
+    with _pool_lock:
+        pending = _pool_reads.get(initial)
+        if pending is None:
+            _pool_reads[initial] = current = Future()
+    if pending is not None:
+        return pending.result()
     try:
-        return client.get_status(uuid_)
-    except Exception as e:
-        return "unknown"
+        client = _get_autodl_client()
+        targets = client.get_pool()
+        statuses = ac.pool_statuses(client, targets)
+        rows = [{"uuid": p["uuid"], "status": state, "priority": p.get("priority", 0),
+                 "region": p.get("region", ""), "gpu_spec": p.get("gpu_spec", "")}
+                for p, state in zip(targets, statuses, strict=True)]
+        current.set_result(rows)
+        return rows
+    except Exception as exc:
+        current.set_exception(exc)
+        raise
+    finally:
+        with _pool_lock:
+            _pool_reads.pop(initial, None)
 
 
 
@@ -359,16 +385,15 @@ def instance_status():
         return {"pool": [], "status": "direct", "owned": False, "busy": bool(watchdog._active_jobs)}
     if not ac.TOKEN:
         return {"pool": [], "status": "unconfigured", "owned": False, "busy": False}
-    client = _get_autodl_client()
-    pool = [{"uuid": p["uuid"], "status": _instance_status(client, p["uuid"]),
-             "priority": p.get("priority", 0), "region": p.get("region", ""),
-             "gpu_spec": p.get("gpu_spec", "")} for p in client.get_pool()]
     global _owned, _closing
+    initial = (_active_instance_uuid, _owned, _pending, _closing)
+    pool = _read_pool(initial)
     uid = _active_instance_uuid
     state = next((p["status"] for p in pool if p["uuid"] == uid), "unknown" if uid else "stopped")
     if uid and state in ac.INACTIVE:
         with watchdog._lock:
-            if not watchdog._active_jobs and uid == _active_instance_uuid:
+            if (not watchdog._active_jobs and uid == _active_instance_uuid and
+                    initial == (_active_instance_uuid, _owned, _pending, _closing)):
                 _owned, _closing = False, None
     if _closing and state not in ac.INACTIVE:
         state = _closing
@@ -614,9 +639,20 @@ def _error(exc):
     return f"连接或处理失败（{type(exc).__name__}），请检查目标实例及对应服务"
 
 
+@app.get("/api/updates")
+async def updates(ids: str, after: str = ""):
+    """Single long poll per tab. Read-only and independent of the watchdog heartbeat."""
+    if not re.fullmatch(r"[0-9a-f]{32}(?:,[0-9a-f]{32}){0,2}", ids) or len(after) > 128:
+        raise HTTPException(400, "任务列表无效")
+    cursor = await _progress.wait(ids.split(","), after.split(","))
+    if cursor is None:
+        raise HTTPException(429, "进度连接过多，请稍后重试")
+    return {"cursor": cursor}
+
+
 @app.get("/api/capabilities")
 def capabilities():
-    return {"version": app.version, "writer": writer.status(), "hosted": hosted.capabilities(), "libtv": libtv.capabilities(),
+    return {"version": app.version, "live_updates": True, "writer": writer.status(), "hosted": hosted.capabilities(), "libtv": libtv.capabilities(),
             "video": "direct" if config.COMFYUI_BASE_URL else ("autodl" if ac.TOKEN else "unconfigured"),
             "max_seconds": config.TOTAL_DURATION_MAX,
             "min_story_seconds": config.STORY_SEGMENT_DURATION_MIN,
@@ -807,6 +843,7 @@ def _draft_worker(path, record, req):
         with _draft_lock:
             _draft_progress[path] = {"chars": chars, "completed": complete,
                                      "total": req.count if req.mode == "story" else 1}
+        _progress.signal(record["draft_id"], partial=True)
 
     try:
         result = _write_script(req, req.mode == "story", report)
@@ -824,6 +861,7 @@ def _draft_worker(path, record, req):
             finally:
                 _drafting.discard(path)
                 _draft_progress.pop(path, None)
+        _progress.signal(record["draft_id"])
 
 
 @app.post("/api/drafts/{draft_id}")
@@ -1002,6 +1040,8 @@ def _save(job_id, *, observed=False, **changes):
     """Persist intent before acting. A cloud receipt, once observed, must survive in memory."""
     with _jobs_lock:
         job = _jobs.get(job_id, {})
+        if "status" in changes and changes["status"] != job.get("status"):
+            changes["stage_started_at"] = time.time()
         record = {**job, **changes}
         record.pop("storage_error", None)
         try:
@@ -1009,10 +1049,12 @@ def _save(job_id, *, observed=False, **changes):
         except OSError as exc:
             if observed:
                 job.update(changes, storage_error=True)
+                _progress.signal(job_id)
             raise CheckpointError("本机无法保存任务进度，请检查 logs 目录权限与磁盘空间，再核对原任务") from exc
         job.pop("storage_error", None)
         job.update(changes)
         _jobs[job_id] = job
+        _progress.signal(job_id)
 
 
 def _record_outcome(job_id, **changes):
@@ -1147,7 +1189,7 @@ def _enqueue(req, story):
                     if not req.confirm_libtv:
                         raise ValueError("请确认发送到指定 LibTV 画布。")
                     libtv.validate(req, durations)
-                    profile_hash = libtv.MODEL_KEY
+                    profile_hash = req.libtv_model
                 else:
                     quote = hosted.quote(req, durations, len(paths))
                     hosted.validate_links(urls, len(paths) if req.video_backend == "hosted" else 0)
@@ -1383,6 +1425,7 @@ def _make_plans(job_id, job, req, entries, uid=None):
             label = (f"已写完 {complete}/{req.count} 段" if job["mode"] == "story"
                      else f"正在编写第 {len(plans)+1} 条")
             job["message"] = f"本机编剧 · {label} · 已收到 {chars} 字符"
+        _progress.signal(job_id, partial=True)
 
     if job["mode"] == "story" and req.auto_plan:
         _save(job_id, status="writing", message=f"编剧正在把主题拆为 {req.count} 段")
@@ -1439,8 +1482,8 @@ def _libtv_pipeline(job_id, job):
             dest = str(Path(config.OUTPUTS_DIR)/f"{job_id}_seg{i+1:02d}.mp4")
             _save(job_id,status="downloading",message=f"正在取回 LibTV 节点 {name}",
                   current_prompt=libtv.prompt(job["plans"][i]["script"]))
-            libtv.download(project,name,dest)
-            _store_clip(job_id,job,i,name,dest,paths)
+            verified = libtv.download(project,name,dest)
+            _store_clip(job_id,job,i,name,dest,paths,verified=verified)
         _finish_video(job_id,job,req,paths)
         return
     if job.get("libtv_nodes"):
@@ -1455,7 +1498,7 @@ def _libtv_pipeline(job_id, job):
     if any(len(libtv.prompt(p["script"]).encode("utf-16-le")) > 56000 for p in plans):
         raise ValueError("单段提示词超出命令行长度限制，请缩短后再试。")
     _save(job_id,status="uploading",message="正在核对 LibTV 项目和模型规格")
-    libtv.preflight(project,req.quality,req.aspect_ratio,[p["duration_sec"] for p in plans],len(local))
+    libtv.preflight(project,req.quality,req.aspect_ratio,[p["duration_sec"] for p in plans],len(local),req.libtv_model)
     prefix = "TSSL-"+job_id[:12]
     refs = [f"{prefix}-img{n+1}" for n in range(len(local))]
     nodes = [f"{prefix}-shot{n+1:02d}" for n in range(start,job["total"])]
@@ -1466,7 +1509,7 @@ def _libtv_pipeline(job_id, job):
         libtv.upload(project,refs[n],clean_png(path,digest),n)
     for n,plan in enumerate(plans):
         _save(job_id,message=f"正在创建 LibTV 草稿 {n+1}/{len(plans)}",current_prompt=libtv.prompt(plan["script"]))
-        libtv.create(project,nodes[n],refs,plan["script"],plan["duration_sec"],req.aspect_ratio,req.quality,n)
+        libtv.create(project,nodes[n],refs,plan["script"],plan["duration_sec"],req.aspect_ratio,req.quality,n,req.libtv_model)
         _save(job_id,libtv_prepared=n+1)
     _save(job_id,status="paused",message="草稿已送达。请在 LibTV 核对画面、连线和费用，生成完成后回这里取回。")
 
@@ -1528,7 +1571,10 @@ def _hosted_pipeline(job_id, job, urls):
             _save(job_id, observed=True, prompt_id=pid, prompt_ids=job["prompt_ids"]+[pid], submitting=False)
         def progress(label):
             with _jobs_lock:
-                job["message"] = f"托管{label} · 第 {i+1}/{total} 段"
+                message = f"托管{label} · 第 {i+1}/{total} 段"
+                if job.get("message") != message:
+                    job["message"] = message
+                    _progress.signal(job_id)
         _save(job_id, status="generating", message=f"正在查询托管任务 · 第 {i+1}/{total} 段")
         hosted.retrieve(pid, path, progress)
         _store_clip(job_id, job, i, pid, path, paths)
@@ -1566,6 +1612,8 @@ def _pipeline(job_id, job):
             _save(job_id, observed=True, instance_uuid=uid, direct_id=_url_hash(url) if uid == "direct" else None)
         if not job.get("plans"):
             _make_plans(job_id, job, req, entries, uid)
+        if uid == "direct":
+            writer.shutdown_local()
         client = m3.ComfyUIClient(url)
         if story and not job.get("links"):
             links = _links(req)
@@ -1640,8 +1688,8 @@ def _pipeline(job_id, job):
     _finish_video(job_id, job, req, paths)
 
 
-def _store_clip(job_id, job, i, pid, path, paths):
-    clip = module4.inspect_clip(path)
+def _store_clip(job_id, job, i, pid, path, paths, *, verified=None):
+    clip = (verified or module4.inspect_clip(path)).copy()
     paths.append(path)
     subs = list(job["subs"])
     subs[i] = dict(subs[i], status="done", message="完成", output_path=path)
@@ -1678,6 +1726,8 @@ def job_history():
         return {"jobs": [{
             "job_id": key, "status": job["status"], "mode": job["mode"],
             "hosted_quote": job.get("hosted_quote"), "libtv": job["request"].get("video_backend")=="libtv",
+            "direct": job.get("instance_uuid") == "direct",
+            "roles": [c["name"] for c in job.get("cast", []) if c.get("name") and c.get("kind") == "char"],
             "started_at": job["started_at"], "total": job["total"],
             "completed": len(job.get("segment_paths", [])), "media": job.get("media"),
             "soundtrack_count": len(job.get("soundtracks", [])),

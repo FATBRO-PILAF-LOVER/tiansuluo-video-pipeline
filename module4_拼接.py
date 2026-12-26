@@ -2,8 +2,9 @@
 """模块 4：FFmpeg 拼接 — 按镜头顺序把片段合成完整成片
 
 做法：
-1. 先统一所有片段规格（分辨率、帧率、编码），避免拼接花屏/报错。
-2. 分别对齐视频帧和音频采样数，使用 concat 滤镜一次编码。
+1. 相同画幅、固定帧率的兼容 H.264 片段可直接保留原始视频码流。
+2. 其他素材统一画幅与帧率，使用 concat 滤镜一次编码。
+3. 两种路径都逐段对齐音频采样数。
 """
 
 import os
@@ -11,6 +12,7 @@ import subprocess
 import time
 import tempfile
 import re
+from pathlib import Path
 
 import config
 from local_files import publish
@@ -39,7 +41,7 @@ def _run(cmd: list, cwd=None):
 def inspect_clip(path):
     """Check the entire video stream without requiring a separate ffprobe install."""
     ff = _ffmpeg_path()
-    result = subprocess.run([ff, "-nostdin", "-hide_banner", "-xerror", "-i", str(path),
+    result = subprocess.run([ff, "-nostdin", "-hide_banner", "-xerror", "-filter_threads", "1", "-i", str(path),
                              "-map", "0:v:0", "-map", "0:a:0?", "-progress", "pipe:1",
                              "-nostats", "-f", "null", "-"], capture_output=True,
                             encoding="utf-8", errors="replace")
@@ -99,12 +101,23 @@ def end_frame(path):
     """Extract the last decodable frame, without changing the source clip."""
     base = os.path.splitext(path)[0] + "_end"
     result = base + ".png"
-    tmp = base + ".tmp.png"
-    _run([_ffmpeg_path(), "-y", "-nostdin", "-sseof", "-0.5", "-i", path,
-          "-map", "0:v:0", "-an", "-update", "1", tmp])
-    if not os.path.isfile(tmp) or not os.path.getsize(tmp):
-        raise RuntimeError("无法提取上一段的尾帧")
-    publish(tmp, result)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(result))) as work:
+        tmp = os.path.join(work, "end.png")
+        # Reverse only the final half-second. Encode a single PNG instead of rewriting
+        # it once per decoded frame. Preserve B-frame presentation order.
+        ff = _ffmpeg_path()
+        output = ["-frames:v", "1", "-update", "1", tmp]
+        _run([ff, "-nostdin", "-sseof", "-0.5", "-i", path,
+              "-map", "0:v:0", "-an", "-vf", "reverse", *output])
+        if not os.path.isfile(tmp) or not os.path.getsize(tmp):
+            # The audio may outlast the picture. Seeking from the container's
+            # end can succeed without emitting any video at all.
+            last = inspect_clip(path)["frames"] - 1
+            _run([ff, "-nostdin", "-y", "-i", path, "-map", "0:v:0", "-an",
+                  "-vf", f"trim=start_frame={last}", *output])
+        if not os.path.isfile(tmp) or not os.path.getsize(tmp):
+            raise RuntimeError("无法提取上一段的尾帧")
+        publish(tmp, result)
     return result
 
 
@@ -146,8 +159,87 @@ def chapter_starts(clips, media):
         return []
 
 
+def _same_packets(result, clips, width, height, fps):
+    """Require equal AVC headers, exact CFR and every source packet in order."""
+    counts = [c["frames"] for c in clips]
+    count = len(counts) + 1  # Original streams followed by the concat demuxer's stream.
+    inputs = result.stderr.partition("Stream mapping:")[0]
+    formats = re.findall(r"Video: h264 .*?\(avc1 / .*?\), (yuv420p\([^)]*progressive\))", inputs)
+    if "displaymatrix" in inputs.lower() or len(formats) != count or len(set(formats)) != 1:
+        return False
+    data = result.stdout
+    headers = re.findall(r"(?m)^#extradata \d+,\s*[1-9]\d*, ([0-9a-f]{64})$", data)
+    clocks = re.findall(r"(?m)^#tb \d+: 1/(\d+)$", data)
+    if (len(re.findall(r"(?m)^#codec_id \d+: h264$", data)) != count or
+            len(headers) != count or len(set(headers)) != 1 or
+            len(clocks) != count or len(set(clocks)) != 1 or
+            len(re.findall(r"(?m)^#sar \d+: 1/1$", data)) != count or
+            len(re.findall(rf"(?m)^#dimensions \d+: {width}x{height}$", data)) != count):
+        return False
+    tick, remainder = divmod(int(clocks[0]), fps)
+    if not tick or remainder:
+        return False
+    streams = [[] for _ in range(count)]
+    for row in data.splitlines():
+        if row.startswith("#"):
+            continue
+        index, dts, pts, duration, _, digest = row.split(",")
+        if int(duration) != tick:
+            return False
+        streams[int(index)].append((int(dts), int(pts), digest.strip()))
+    # DTS need not equal PTS (B-frames). Check both timelines, including at cuts.
+    start = streams[0][0][0]
+    offset = 0
+    expected = []
+    for packets, frames in zip(streams[:-1], counts):
+        if len(packets) != frames or sorted(p[1] for p in packets) != list(range(0, frames*tick, tick)):
+            return False
+        for i, (dts, pts, digest) in enumerate(packets):
+            if dts != start + i*tick:
+                return False
+            expected.append((dts+offset, pts+offset, digest))
+        offset += frames*tick
+    return streams[-1] == expected
+
+
+def _copy_video(ffmpeg, paths, clips, width, height, fps, audio_filters, work):
+    """Try a packet-preserving join. An unsupported muxer or uncertain match falls back."""
+    if fps <= 0 or any((c["width"], c["height"], c.get("fps"), c["audio"]) !=
+                       (width, height, fps, clips[0]["audio"]) for c in clips):
+        return None
+    manifest = ["ffconcat version 1.0"]
+    inputs = []
+    for path, clip in zip(paths, clips):
+        name = Path(path).absolute().as_posix()
+        if not name.lower().endswith(".mp4") or "\n" in name or "\r" in name:
+            return None
+        quoted = name.replace("'", "'\\''")
+        manifest.extend([f"file 'file:{quoted}'", f"duration {clip['frames']/fps:.9f}"])
+        inputs.extend(["-protocol_whitelist", "file", "-f", "mov", "-i", name])
+    listing = Path(work)/"shots.ffconcat"
+    target = Path(work)/"copied.mp4"
+    n = len(paths)
+    # Inspect the compressed packets while muxing. No ffprobe dependency and no
+    # extra decoding. A separate input per shot keeps the existing audio edits.
+    maps = [item for i in range(n+1) for item in ("-map", f"{i}:v:0")]
+    try:
+        listing.write_text("\n".join(manifest)+"\n", encoding="utf8")
+        result = _run([ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-xerror", "-copyts", *inputs,
+                       "-protocol_whitelist", "file", "-safe", "0", "-auto_convert", "0",
+                       "-f", "concat", "-i", str(listing), "-filter_complex_threads", "2",
+                       "-filter_complex", ";".join(audio_filters), "-map", f"{n}:v:0", "-map", "[a]",
+                       "-map_metadata", "-1", "-map_chapters", "-1", "-c:v", "copy",
+                       "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(target),
+                       *maps, "-c:v", "copy", "-f", "framehash", "-hash", "sha256", "pipe:1"])
+        if _same_packets(result, clips, width, height, fps):
+            return target
+    except (RuntimeError, OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def concat_shots(shot_paths, output_path=None, fps=24, width=None, height=None, *, ratio=None, clips=None):
-    """One encode, separate frame/sample timelines. Normalise only the delivery copy."""
+    """Preserve compatible H.264 video or normalize once. Always align the audio per shot."""
     ffmpeg = _ffmpeg_path()
     if not shot_paths:
         raise ValueError("没有可拼接的片段")
@@ -158,7 +250,7 @@ def concat_shots(shot_paths, output_path=None, fps=24, width=None, height=None, 
         output_path = f"{config.FINAL_DIR}/成片_{time.time_ns()}.mp4"
     width, height = delivery_size(width or clips[0]["width"], height or clips[0]["height"], ratio)
     fps, rate = int(fps), 48000
-    inputs, filters = [], []
+    inputs, video_filters, audio_filters = [], [], []
     for i, (path, info) in enumerate(zip(shot_paths, clips)):
         inputs += ["-threads", "2", "-i", os.fspath(path)]
         # H3 rounds to multiples of 32. Crop slight excess; letterbox larger differences.
@@ -169,20 +261,31 @@ def concat_shots(shot_paths, output_path=None, fps=24, width=None, height=None, 
                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
         frames = _output_frames(info, fps)
         samples = round(frames * rate / fps)
-        filters.append(f"[{i}:v:0]setpts=PTS-STARTPTS,fps={fps},{fit},setsar=1,format=yuv420p,"
-                       f"tpad=stop=1:stop_mode=clone,trim=end_frame={frames},setpts=N/({fps}*TB)[v{i}]")
+        video_filters.append(f"[{i}:v:0]setpts=PTS-STARTPTS,fps={fps},{fit},setsar=1,format=yuv420p,"
+                             f"tpad=stop=1:stop_mode=clone,trim=end_frame={frames},setpts=N/({fps}*TB)[v{i}]")
         source = f"[{i}:a:0]aresample={rate}" if info["audio"] else f"anullsrc=r={rate}:cl=stereo"
-        filters.append(f"{source},aformat=channel_layouts=stereo,apad,atrim=end_sample={samples},"
-                       f"asetpts=N/SR/TB,afade=t=in:ns=288,afade=t=out:ss={max(0,samples-288)}:ns=288[a{i}]")
+        audio_filters.append(f"{source},aformat=channel_layouts=stereo,apad,atrim=end_sample={samples},"
+                             f"asetpts=N/SR/TB,afade=t=in:ns=288,afade=t=out:ss={max(0,samples-288)}:ns=288[a{i}]")
     n = len(clips)
-    filters += ["".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]",
-                "".join(f"[a{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]"]
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(output_path))) as tmp:
+    video_filters.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]")
+    audio_filters.append("".join(f"[a{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]")
+    folder = os.path.dirname(os.path.abspath(output_path))
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        copied = _copy_video(ffmpeg, shot_paths, clips, width, height, fps, audio_filters, tmp)
+        if copied:
+            publish(copied, output_path)
+            return output_path
+    # Release any partial copy before allocating space for the normal encode.
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
         target = os.path.join(tmp, "joined.mp4")
+        filters = video_filters + audio_filters
+        # Leave room for input decoding, filters and the rest of the workbench.
+        cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        encoder_threads = "6" if cpus >= 12 and width * height >= 1280 * 720 else "4"
         _run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", *inputs,
               "-filter_complex_threads", "2", "-filter_complex", ";".join(filters),
               "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-crf", "16",
-              "-preset", "veryfast", "-threads", "4", "-pix_fmt", "yuv420p",
+              "-preset", "veryfast", "-threads", encoder_threads, "-pix_fmt", "yuv420p",
               "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", target])
         publish(target, output_path)
     return output_path

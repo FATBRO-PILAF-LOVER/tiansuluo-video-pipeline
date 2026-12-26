@@ -12,6 +12,8 @@
 参考开源方案 autodl-cli（npm），本模块是它的 Python 等价实现的最小集。
 """
 
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 import json
 import math
 import os
@@ -314,6 +316,50 @@ class AutoDLClient:
         if not domain:
             raise RuntimeError("实例未开机或未返回 6006 服务地址")
         return normalize_comfyui_url(domain)
+
+
+def pool_statuses(client, pool) -> list[str]:
+    """Dashboard reads only. Preserve pool order and never retry an uncertain status."""
+    def read(reader, entry):
+        try:
+            value = reader.get_status(entry["uuid"])
+            return value if isinstance(value, str) and value.strip() else "unknown"
+        except Exception:
+            return "unknown"
+
+    session = getattr(client, "session", None)
+    separate = isinstance(session, requests.sessions.Session)
+    # Preserve custom transports (including offline adapters) instead of replacing
+    # their routing with a fresh network connection or sharing them across threads.
+    custom = separate and (type(session) is not requests.sessions.Session
+                           or any(name in vars(session) for name in ("get", "request", "send"))
+                           or any(type(a) is not requests.adapters.HTTPAdapter for a in session.adapters.values()))
+    if len(pool) < 2 or custom:
+        return [read(client, entry) for entry in pool]
+
+    workers = min(3, len(pool))
+
+    def batch(start):
+        entries = pool[start::workers]
+        if not separate:  # Lightweight clients without a requests session.
+            return [read(client, entry) for entry in entries]
+        try:
+            # Keep each connection on its own thread and close it after the batch.
+            reader = copy(client)
+            with requests.Session() as reader.session:
+                reader.session.headers["Authorization"] = reader.token
+                return [read(reader, entry) for entry in entries]
+        except Exception:
+            return ["unknown"] * len(entries)
+
+    results = ["unknown"] * len(pool)
+    try:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pool-status") as executor:
+            for start, states in enumerate(executor.map(batch, range(workers))):
+                results[start::workers] = states
+    except (RuntimeError, OSError):
+        pass  # Could not start all workers. Unconfirmed rows stay unknown, never replay.
+    return results
 
 
 def normalize_comfyui_url(domain: str) -> str:

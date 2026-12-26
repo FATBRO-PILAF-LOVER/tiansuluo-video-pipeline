@@ -112,6 +112,7 @@ function restore(i){
   return t;
 }
 function save(t){
+  if(drafts[t.i]!==t)return;
   const {job,polling,writing,submitting,error,jobId,selected,mixing,...draft}=t;
   setStorage(key+t.i,JSON.stringify(draft));
   setStorage(jobKey(t.i),jobId);
@@ -146,11 +147,14 @@ const inlineUpload=t=>t.backend==='hosted_direct';
 const autoUpload=t=>inlineUpload(t)||t.backend==='hosted_s3'||temporary(t);
 const hosted=t=>t.backend==='hosted'||autoUpload(t);
 const libtv=t=>t.backend==='libtv';
+const flashKey='star-video2.6-flash',miniKey='star-video2-mini';
+const mini=t=>t.libtvModel===miniKey;
+const canvasModel=t=>caps.libtv?.models?.[t.libtvModel||flashKey]||caps.libtv?.model||'Seedance 2.6 Flash';
 const cloud=t=>hosted(t)||libtv(t);
 const defaultUpload=()=>caps.hosted?.inline?'hosted_direct':caps.hosted?.storage?'hosted_s3':'hosted';
 const imageCount=t=>t.refs.filter(r=>r.image).length;
 const imageLimit=t=>libtv(t)?9:hosted(t)?(['high','hd'].includes(t.quality)?7:9):caps.max_images;
-const clipMax=t=>Math.min(isStory(t)?storyMax():caps.max_seconds,libtv(t)?30:hosted(t)?15:Infinity);
+const clipMax=t=>Math.min(isStory(t)?storyMax():caps.max_seconds,libtv(t)?(mini(t)?15:30):hosted(t)?15:Infinity);
 const canFrame=t=>cloud(t)?autoUpload(t)&&imageCount(t)<imageLimit(t):caps.frame;
 function validTiming(t){
   if(!isStory(t))return Number.isInteger(t.duration)&&t.duration>=(libtv(t)?4:1)&&t.duration<=clipMax(t);
@@ -194,11 +198,11 @@ function signature(t){
   return JSON.stringify([t.mode,t.text.trim(),t.ratio,time,
     t.refs.map(r=>[r,characters.find(c=>c.folder===r.folder)?.name,characters.find(c=>c.folder===r.folder)?.description])]);
 }
-async function api(path,body,method,deadline=30000){
+async function api(path,body,method,deadline=30000,controller=new AbortController()){
   const opts={method:method||(body===undefined?'GET':'POST'),cache:'no-store'};
   if(body instanceof FormData)opts.body=body;
   else if(body!==undefined){opts.headers={'Content-Type':'application/json'};opts.body=JSON.stringify(body);}
-  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),deadline);
+  const timer=setTimeout(()=>controller.abort(),deadline);
   opts.signal=controller.signal;
   try{
     const res=await fetch('/api/'+path,opts);
@@ -223,7 +227,7 @@ function reset(t,keep=false){
   if(keep){
     Object.assign(clean,{mode:t.mode,text:t.text,ratio:t.ratio,duration:t.duration,refs:t.refs,
       count:t.count,seconds:t.seconds,durations:t.durations,longStory:t.longStory,quality:t.quality,transition:t.transition,backend:t.backend,shutdown:t.shutdown,
-      libtvProject:t.libtvProject,review:t.review,raw:t.raw,cues:t.cues});
+      libtvProject:t.libtvProject,libtvModel:t.libtvModel,review:t.review,raw:t.raw,cues:t.cues});
   }
   drafts[t.i]=clean;save(clean);render();
 }
@@ -280,16 +284,74 @@ function assign(t,ref){
   t.error='';save(t);close();render();
 }
 function uploadRef(t,kind){
-  filePicker(async file=>{
-    const form=new FormData();form.set('file',file);form.set('kind',kind);
-    const data=await api('upload',form);
-    assign(t,{kind,image:data.filename});
+  filePicker(file=>addPicture(t,kind,file));
+}
+async function addPicture(t,kind,file){
+  if(t!==task()||busy(t)||t.jobId)throw new Error('请先回到原草稿。');
+  if(kind==='char'&&t.refs.some(r=>r.kind==='char'&&!r.folder))throw new Error('已有临时角色图，请先移除旧图。');
+  const form=new FormData();form.set('file',file);form.set('kind',kind);
+  const data=await api('upload',form);
+  assign(t,{kind,image:data.filename});
+}
+function offerPicture(file){
+  const t=task();
+  if(t.jobId||busy(t)||$('modal').open)return;
+  if(!/\.(png|jpe?g|webp|bmp)$/i.test(file.name))return notice('请使用 PNG、JPG、WebP 或 BMP 图片。');
+  if(t.refs.length>=9||imageCount(t)>=imageLimit(t))return notice('图片已满，请先移除一张。');
+  const src=URL.createObjectURL(file),preview=pic(src,'参考图预览');
+  preview.className='pasted-picture';
+  $('modal').addEventListener('close',()=>URL.revokeObjectURL(src),{once:true});
+  const actions=h('div','actionrow');
+  const choose=kind=>async()=>{
+    for(const el of actions.children)el.disabled=true;
+    try{await addPicture(t,kind,file);}
+    finally{for(const el of actions.children)el.disabled=false;}
+  };
+  if(!t.refs.some(r=>r.kind==='char'&&!r.folder))actions.append(button('用作角色图',choose('char'),'strong','cast'));
+  if(t.refs.filter(r=>r.kind==='env').length<2)actions.append(button('用作场景图',choose('env'),'outline','image'));
+  if(!actions.children.length){URL.revokeObjectURL(src);return notice('临时角色图与场景图已满。');}
+  modal('添加到草稿 '+(t.i+1),preview,p('按用途选择，图片先保存到本机。暂时不会发送给视频服务。'),actions);
+}
+function pictureShortcuts(){
+  const panel=document.querySelector('.editor');
+  const editing=()=>!$('modal').open&&!task().jobId&&!busy(task());
+  document.addEventListener('paste',event=>{
+    if(!editing()||event.clipboardData?.getData('text/plain'))return;
+    const files=Array.from(event.clipboardData?.files||[]);
+    if(!files.length||!files[0].type.startsWith('image/'))return;
+    event.preventDefault();
+    if(files.length!==1)return notice('请一次粘贴一张参考图。');
+    offerPicture(files[0]);
+  });
+  document.addEventListener('dragover',event=>{
+    if(!event.dataTransfer?.types.includes('Files')||$('modal').open)return;
+    event.preventDefault();
+    panel.classList.toggle('receiving',editing()&&panel.contains(event.target));
+  });
+  document.addEventListener('dragleave',event=>{
+    if(!panel.contains(event.relatedTarget))panel.classList.remove('receiving');
+  });
+  document.addEventListener('drop',event=>{
+    panel.classList.remove('receiving');
+    if(!event.dataTransfer?.files.length||$('modal').open)return;
+    event.preventDefault();
+    if(!editing()||!panel.contains(event.target))return;
+    if(event.dataTransfer.files.length!==1)return notice('请一次拖入一张参考图。');
+    offerPicture(event.dataTransfer.files[0]);
   });
 }
 
 async function openLibrary(t=null){
   await reloadLibrary();
-  const grid=h('div','libgrid');
+  const grid=h('div','libgrid'),search=h('input'),empty=p('没找到匹配的角色。','blank');
+  search.type='search';search.placeholder='搜索角色名或外观描述';search.setAttribute('aria-label','搜索角色');
+  search.oninput=()=>{
+    const query=search.value.trim().toLowerCase();
+    const cards=[...grid.children];
+    for(const card of cards)card.hidden=!card.textContent.toLowerCase().includes(query);
+    empty.hidden=cards.some(card=>!card.hidden);
+  };
+  empty.hidden=true;
   for(const c of characters){
     const photo=c.images[0]?pic(imageURL({folder:c.folder,image:c.images[0]}),c.name):c.name[0];
     const active=t?.refs.some(r=>r.folder===c.folder);
@@ -303,7 +365,7 @@ async function openLibrary(t=null){
   }
   modal(t?'选择出场角色':'角色仓库',
     row(p(t?'选择后，角色名和描述会写进编剧要求与视频提示词。':'当前作品已锁定。新建草稿或点「修改创意」即可选角。'),button('新角色',()=>openCharacter(null,t,true),'strong','plus')),
-    grid.children.length?grid:h('div','blank',h('h3','','为主角建一张角色卡'),p('填写外形和动作习惯，也可以稍后补图。')),
+    characters.length>3?search:null,empty,grid.children.length?grid:h('div','blank',h('h3','','为主角建一张角色卡'),p('填写外形和动作习惯，也可以稍后补图。')),
     t&&imageLimit(t)?button('使用临时角色图',()=>uploadRef(t,'char'),'outline','image'):null);
 }
 function openCharacter(c,t,editing=false){
@@ -416,7 +478,7 @@ function renderRefs(t){
       list.append(button('场景图',()=>uploadRef(t,'env'),'addref','plus'));
   }
   const label=h('div','caption',h('span','','角色与场景'),t.refs.length?
-    button('查看实际描述',()=>preview(t),'plain','eye'):small('可选 · 每个角色可带一张图'));
+    button('查看实际描述',()=>preview(t),'plain','eye'):small('可选 · 支持拖入或粘贴图片'));
   return h('div','field',label,list,!cloud(t)&&caps.profile==='wan22'?p('Wan 仅使用一张起始画面，建议使用单幅场景图。连续镜头会接入上一段尾帧。'):null);
 }
 function base(t){return {ref_images:t.refs,aspect_ratio:t.ratio};}
@@ -812,7 +874,14 @@ function libtvPanel(t){
       notice(libtvProjects.length?'请确认接收素材的项目。':'没有找到项目，可新建画布后填写项目 ID。');
     }finally{refresh.disabled=false;}
   },'outline tiny','refresh');
-  panel.append(row(h('b','',cfg.model),h('div','row',login,refresh)));
+  panel.append(row(small(cfg.signed_in?'选择接收草稿的画布':'请登录后刷新项目'),h('div','row',login,refresh)));
+  if(cfg.models)panel.append(field('画布模型',choice('画布模型',Object.entries(cfg.models),t.libtvModel||flashKey,v=>{
+    t.libtvModel=v;
+    if(mini(t)&&t.quality==='high')t.quality='standard';
+    save(t);render();
+  })));
+  panel.append(p(mini(t)?'Mini 每段 4–15 秒，最高 720p。账号权限及费用以画布为准。':
+    'Seedance 2.6 Flash 可能要求会员，积分充足也可能无法生成。可选 Mini 或切换视频服务。','note'));
   const input=h('input');input.placeholder='粘贴 LibTV 画布链接或项目 ID';input.autocomplete='off';input.maxLength=512;
   input.value=t.libtvProject||'';
   input.oninput=()=>{
@@ -858,7 +927,7 @@ function servicePanel(t){
   function choose(v){
     if(t.backend===v)return;
     if(v!=='classic'&&!hosted(t)&&t.quality==='high')t.quality='standard';
-    if((v==='classic'||v==='libtv')&&['hd','detail'].includes(t.quality))t.quality='standard';
+    if((v==='classic'||v==='libtv')&&['hd','detail'].includes(t.quality)||v==='libtv'&&mini(t)&&t.quality==='high')t.quality='standard';
     t.backend=v;t.transition='auto';t.error='';save(t);render();
   }
   function card(id,title,subtitle,status,selected,action){
@@ -1059,7 +1128,7 @@ function drawEditor(t){
     story?field(t.source?'重拍时长':'统一时长',choice('统一时长',
       [...(mixed(lengths(t))?[['mixed','各段不同']]:[]),...secondOptions(storyMin(),clipMax(t))],
       mixed(lengths(t))?'mixed':t.seconds,v=>{if(v!=='mixed')setTiming(t,Number(v));})):null,
-    field('画质',choice('画质',libtv(t)?[['draft','480p'],['standard','720p'],['high','1080p']]:hosted(t)?[['draft','480p'],['standard','768p'],
+    field('画质',choice('画质',libtv(t)?[['draft','480p'],['standard','720p'],...(mini(t)?[]:[['high','1080p']])]:hosted(t)?[['draft','480p'],['standard','768p'],
       ...(caps.hosted?.rates.detail?[['detail','1088p · 增强']]:[]),...(caps.hosted?.rates.hd?[['hd','1080p · 极速']]:[]),['high','2K · 1440p']]:
       [['draft','草稿'],['standard','标准'],['high','高清']],t.quality,v=>update('quality',v))));
   if(story&&t.source)opts.querySelector('[aria-label="段数"]').disabled=true;
@@ -1124,7 +1193,7 @@ function showActions(t){
       if(complete(t))btns.append(button('清空并返回',()=>clearFinishedDraft(t),'outline'));
       if(t.job.status==='done'&&t.job.mode==='single'&&t.job.plans?.length===1&&hasRoleImage(t))
         btns.append(button('加强参考图',()=>strengthen(t),'outline','image'));
-      if(caps.hosted&&t.job.status==='done'&&(t.job.mode==='story'?
+      if(caps.hosted&&(t.job.status==='done'||libtv(t)&&t.job.status==='paused')&&(t.job.mode==='story'?
         (t.job.story?.segments||t.job.segments)?.length:t.job.plans?.length===1)){
         btns.append(button('同稿换服务',()=>compareDraft(t),'outline'));
       }
@@ -1180,7 +1249,6 @@ async function pollDraft(t,create=false){
       t.draftProgress=reply.progress||null;
       const elapsed=Math.max(0,Math.floor(Date.now()/1000-reply.started_at));
       t.elapsed=elapsed;
-      if(task()===t)showActions(t);
       return;
     }
     if(reply.status==='done'){
@@ -1195,7 +1263,10 @@ async function pollDraft(t,create=false){
       t.writing=false;t.pendingDraft=null;
     }
   }finally{
-    t.polling=false;save(t);
+    t.polling=false;
+    if(drafts[t.i]!==t)return;
+    if(!t.writing)save(t);
+    watchProgress();
     if(t===task()){
       if(!t.writing){
         render();
@@ -1212,7 +1283,7 @@ function requestFor(t){
   if(!validTiming(t))throw new Error('请先核对时长。');
   if(!t.text.trim()||t.review&&!r)throw new Error('请检查主题及角色设定，重新编剧后再提交。');
   const body={...base(t),request_id:requestID(),cast_id:r?.cast_id||'',quality:t.quality,
-    ...(cloud(t)?{video_backend:t.backend}:{}),...(libtv(t)?{libtv_project:t.libtvProject}:{}),
+    ...(cloud(t)?{video_backend:t.backend}:{}),...(libtv(t)?{libtv_project:t.libtvProject,libtv_model:t.libtvModel||flashKey}:{}),
     shutdown_after:!cloud(t)&&caps.video==='autodl'&&t.shutdown};
   if(!story)return {...body,theme:t.text,duration_sec:t.duration,script:r?.script||((t.raw||!canWrite())?t.text:'')};
   return {...body,outline:t.text,story_title:r?.story_title||'',count:t.count,...timingData(t),cues:activeCues(t),transition:t.transition,auto_plan:!r,
@@ -1226,7 +1297,7 @@ function askSubmit(t){
     const project=libtvProjects.find(p=>p.id===t.libtvProject);
     return confirmDialog('确认发送到 LibTV',
       '项目 '+(project?project.name+' · ':'')+t.libtvProject+'。'+scriptSource(t,body)+'，发送 '+imageCount(t)+' 张参考图和 '+count+
-      ' 段提示词，画布成员可能看到这些素材。只创建 Seedance 2.6 Flash 草稿，不会点击生成或启动实例。请在画布核对费用并生成，完成后回工作台取回。',
+      ' 段提示词，画布成员可能看到这些素材。只创建 '+canvasModel(t)+' 草稿，不会点击生成或启动实例。请在画布核对权限和费用后生成，完成后回工作台取回。',
       '确认发送草稿',()=>{close();return submit(t,body,[],false,true);});
   }
   if(hosted(t))return confirmHosted(t,body);
@@ -1275,15 +1346,19 @@ function hydrate(t,j){
     ratio:j.aspect_ratio||'9:16',quality:j.quality||'standard',duration:j.duration_sec||j.plans?.[0]?.duration_sec||6,
     durations:segs?.length?segs.map(s=>s.duration_sec):[...(j.durations||[])],
     count:segs?.length||j.count||4,seconds:segs?.[0]?.duration_sec||j.seconds||5,longStory:j.long_story===true,
-    backend:j.video_backend||'classic',libtvProject:j.libtv_project||'',transition:j.transition||(j.continuity===false?'cut':'auto')});
+    backend:j.video_backend||'classic',libtvProject:j.libtv_project||'',libtvModel:j.libtv_model||flashKey,transition:j.transition||(j.continuity===false?'cut':'auto')});
 }
 function compareDraft(t){
   const old=t.job;
   const options=serviceChoices().filter(([id])=>id!==(hosted(t)?'hosted':t.backend));
   if(caps.libtv&&!libtv(t))options.push(['libtv','LibTV 画布']);
+  if(libtv(t)&&caps.libtv?.models){
+    const other=mini(t)?flashKey:miniKey;
+    options.unshift([other,'LibTV · '+caps.libtv.models[other]]);
+  }
   const pick=choice('对比服务',options,options[0][0],()=>{});
   modal('同稿换服务',p('沿用剧本、选角、画幅和各段秒数，不再调用编剧。画质和转场按目标服务重新选择。新拍会另计费，当前只创建草稿。'),
-    field('对比服务',pick),p('原片会留在作品记录。优先使用空白草稿，若没有空位则在当前页编辑。','small'),
+    field('对比服务',pick),p('原任务会留在作品记录。优先使用空白草稿，若没有空位则在当前页编辑。','small'),
     row(button('取消',close,'plain'),button('创建对比草稿',()=>{
       if(t.job!==old||busy(t))throw new Error('作品状态已变化，请重新打开。');
       const slot=drafts.find(d=>!busy(d)&&!d.jobId&&!d.text&&!d.refs.length&&!d.review&&!d.cues?.some(Boolean))||t;
@@ -1291,6 +1366,7 @@ function compareDraft(t){
       next.review=reviewFromJob(next,old);
       if(!next.review)throw new Error('原稿不可用，请在作品记录中核对。');
       next.backend=pick.value==='hosted'&&imageCount(next)?defaultUpload():pick.value;next.quality='standard';next.transition='auto';
+      if([miniKey,flashKey].includes(pick.value)){next.backend='libtv';next.libtvModel=pick.value;}
       drafts[next.i]=next;save(next);close();switchTab(next.i);
       notice('已沿用原稿，尚未提交。请核对服务、画质与转场。');
     },'strong')));
@@ -1328,16 +1404,60 @@ async function poll(t,force=false){
       before.storage_error!==job.storage_error||
       before.soundtracks?.length!==job.soundtracks?.length;
     if(!before)hydrate(t,job);
-    t.job=job;t.request=null;t.error='';save(t);
+    t.job=job;t.request=null;t.error='';
+    if(!before)save(t);
     if(update||force){
       showDrafts();
-      if(task()===t){drawEditor(t);showActions(t);showPlayer(t);}
+      if(task()===t){
+        // Frequent progress messages must not close expanded storyboards.
+        if(!before||before.status!==job.status||before.current_prompt!==job.current_prompt||
+           before.clips?.length!==job.clips?.length||before.plans?.length!==job.plans?.length||force)drawEditor(t);
+        showActions(t);showPlayer(t);
+      }
       if(terminal(job.status)||!before)refreshInstance();
     }
   }catch(e){
     t.error=e.status===404?'本机暂未查到这个编号。请核对服务和作品记录。':e.message;
     if(task()===t)showActions(t);
-  }finally{t.polling=false;}
+  }finally{t.polling=false;watchProgress();}
+}
+
+// A single outstanding read covers all three draft slots. A connection failure
+// falls back to the ordinary GETs. No create or resume operation is repeated.
+let progressRequest=null, retryUpdatesAt=0;
+const pendingId=t=>t.writing?t.pendingDraft?.id:t.jobId&&!t.submitting&&
+  (!t.job||!terminal(t.job.status)||t.job.shutdown_after&&['done','failed'].includes(t.job.status)&&!t.job.power_message)?t.jobId:null;
+const readProgress=t=>t.writing?pollDraft(t):poll(t);
+const liveEnabled=()=>caps.live_updates&&Date.now()>=retryUpdatesAt;
+function watchProgress(){
+  const active=drafts.filter(t=>pendingId(t));
+  const ids=active.map(pendingId).join(',');
+  if(progressRequest?.ids===ids)return;
+  progressRequest?.controller.abort();progressRequest=null;
+  if(!ids||!liveEnabled())return;
+  const current={ids,controller:new AbortController()};
+  progressRequest=current;
+  followProgress(current,active);
+}
+async function followProgress(current,active){
+  let versions=[];
+  try{
+    while(current===progressRequest){
+      const {cursor}=await api('updates?ids='+current.ids+'&after='+versions.join(','),undefined,'GET',20000,current.controller);
+      if(current!==progressRequest)return;
+      if(!Array.isArray(cursor)||cursor.length!==active.length)throw new Error('进度连接无效');
+      const changed=active.filter((t,i)=>cursor[i]!==versions[i]||t.error);
+      versions=cursor;
+      await Promise.all(changed.map(readProgress));
+      if(current!==progressRequest)return;
+      if(active.some(t=>t.error))throw new Error('等待恢复连接');
+    }
+  }catch{
+    if(current===progressRequest){
+      progressRequest=null;
+      retryUpdatesAt=Date.now()+15000;
+    }
+  }
 }
 async function resume(t){
   if(t.polling)return;
@@ -1403,6 +1523,24 @@ function showChapters(host,v,job){
   v.onloadedmetadata=v.ontimeupdate=v.onseeked=update;
   update();
 }
+function elapsedText(start,end=Date.now()/1000){
+  const seconds=Math.max(0,Math.floor(end-start));
+  return seconds<60?seconds+' 秒':Math.floor(seconds/60)+' 分 '+seconds%60+' 秒';
+}
+function updateTimer(){
+  const el=$('stageTime');
+  if(el)el.textContent='本阶段已用 '+elapsedText(Number(el.dataset.start));
+}
+function progressHeader(job){
+  const title=({queued:'排队中',writing:'正在编剧',booting:'连接视频服务',uploading:'准备素材',
+    generating:'生成与下载',downloading:'取回视频',compositing:'本机合成'})[job.status]||'制作中';
+  const text=small();
+  if(job.stage_started_at){
+    text.id='stageTime';text.dataset.start=job.stage_started_at;
+    text.textContent='本阶段已用 '+elapsedText(job.stage_started_at);
+  }
+  return h('div','live-row',h('div','row',h('i','pulse'),h('strong','',title)),text);
+}
 function showPlayer(t){
   const j=t.job,done=complete(t),ready=j?.segment_paths?.length||0;
   const chosen=t.selected<0?(done?-1:ready-1):t.selected;
@@ -1434,13 +1572,23 @@ function showPlayer(t){
     }),chosen===index&&!score)));
   }else{
     was.video='';
-    const title=t.writing?'编剧正在构思':t.jobId?(j&&terminal(j.status)?'等待处理':'视频制作中'):'等一个好故事';
-    const sub=t.writing?'编剧完成后可查看和编辑':t.jobId?'已完成的片段会出现在这里':'作品生成后，在这里播放';
+    const canvas=libtv(t)&&j?.status==='paused';
+    const title=canvas?'等待画布成片':t.writing?'编剧正在构思':t.jobId?(j&&terminal(j.status)?'等待处理':'视频制作中'):currentReview(t)?'剧本已就绪':'等一个好故事';
+    const sub=canvas?'在 LibTV 完成生成，再点「取回并保存」':t.writing?'编剧完成后可查看和编辑':t.jobId?'已完成的片段会出现在这里':'作品生成后，在这里播放';
     screen.replaceChildren(h('div','art'),h('span','tc',t.ratio+'  /  '+(isStory(t)?'STORY':'CLIP')),
       h('i','corner'),h('i','corner bottom'),h('div','hero',h('b','',title),h('p','',sub)));
   }
   if(!t.jobId){
-    output.append(row(small(libtv(t)?'LibTV · Seedance 2.6 Flash':hosted(t)?'AutoDL 托管 · H3':caps.workflow||'视频服务'),small(isStory(t)?'自动拼接 · MP4':'MP4')));
+    output.append(row(small(libtv(t)?'LibTV · '+canvasModel(t):hosted(t)?'AutoDL 托管 · H3':caps.workflow||'视频服务'),small(isStory(t)?'自动拼接 · MP4':'MP4')));
+    if(!t.writing){
+      const cost=hosted(t)?priceText(hostedPrice(t)):libtv(t)?'画布核价后生成':caps.video==='autodl'?'按开机时长计费':'由服务端计费';
+      const hint=isStory(t)?lengths(t).join(' + ')+' 秒 · 合成 '+totalSeconds(t)+' 秒':t.duration+' 秒 · '+t.ratio;
+      const jump=button('查看操作',()=>{
+        $('actions').scrollIntoView({block:'center',behavior:'smooth'});
+        $('actions').querySelector('.strong:not(:disabled)')?.focus({preventScroll:true});
+      },'outline tiny');
+      output.append(h('div','shoot-summary',row(h('b','',serviceName(t)),small(cost)),row(small(hint),jump)));
+    }
     return;
   }
   if(!j){output.append(p(t.error?'等待重新连接':'正在查找原任务…'));return;}
@@ -1454,12 +1602,14 @@ function showPlayer(t){
     const bars=h('div','progress');
     for(let i=0;i<j.total;i++)bars.append(h('span',i<ready?'complete':i===ready&&!bad?'pending':''));
     const waiting=libtv(t)&&hold;
-    output.append(bars,row(h('strong','',waiting?'等待画布成片':bad?'需要处理':'制作中'),small(ready+' / '+j.total+' 段已存')),
+    if(!bad)output.append(progressHeader(j));
+    output.append(bars,row(h('strong','',waiting?canvasModel(t):bad?'需要处理':'第 '+Math.min(ready+1,j.total)+' / '+j.total+' 段'),small(ready+' / '+j.total+' 段已存')),
       p(j.message+(msg?' '+msg:''),bad?'warn':'note'));
     if(waiting&&j.libtv_nodes)output.append(p('已确认创建 '+j.libtv_prepared+' / '+j.libtv_nodes.length+' 个视频节点。请保留节点名称，取回不会重复创建。'),
       h('pre','actual-prompt',j.libtv_nodes.join('\n')));
+    if(waiting)output.append(p('碰到会员限制？点「同稿换服务」可换模型或切回 AutoDL，保留原提示词和画布。','note'));
     if(hosted(t)&&hold){
-      const when=new Date((j.submit_started_at||j.started_at)*1000).toLocaleString('zh-CN',{hour12:false});
+      const when=jobDate(j.submit_started_at||j.started_at);
       output.append(row(callLogs(),small((j.submit_started_at?'本段提交 ':'本地开始 ')+when)));
       if(j.status==='unknown')output.append(p('找到记录时，用原任务编号续接。未找到时请先核对账户和账单，创建草稿不会提交，重新生成可能重复计费。','small'));
     }
@@ -1485,11 +1635,31 @@ function showPlayer(t){
 function render(){
   showDrafts();drawEditor(task());showActions(task());showPlayer(task());
 }
+function jobDate(secs){
+  return Number.isFinite(secs)?new Date(secs*1000).toLocaleString('zh-CN',{hour12:false}):'时间未记录';
+}
 async function showHistory(){
   const {jobs}=await api('jobs'),rows=stack();
+  const search=h('input'),count=small(),empty=p('没有匹配的作品，试试其他关键词。','blank');
+  search.placeholder='搜作品名、角色、日期或服务';search.type='search';search.setAttribute('aria-label','搜索作品');
+  const filter=choice('筛选作品',[['all','全部记录'],['done','已完成'],['pending','待核对'],['active','处理中'],['failed','失败']],'all',()=>updateRows());
+  const toolbar=h('div','history-tools',search,filter);
+  const entries=[];
+  const updateRows=()=>{
+    const query=search.value.toLowerCase().trim();
+    let n=0;
+    for(const {card,category,keywords} of entries){
+      card.hidden=(filter.value!=='all'&&category!==filter.value)||!keywords.includes(query);
+      if(!card.hidden)n++;
+    }
+    count.textContent='显示 '+n+' / '+entries.length+' 条';
+    empty.hidden=n>0;
+  };
+  search.oninput=updateRows;
   for(const j of jobs){
-    const label=j.status==='done'?'已完成':j.status==='failed'?'失败':terminal(j.status)?'待核对':'处理中';
-    const meta=(j.libtv?'LibTV · ':j.hosted_quote?'托管 · '+j.hosted_quote.resolution+' · ':'')+new Date(j.started_at*1000).toLocaleString('zh-CN',{hour12:false})+' · '+
+    const category=['done','failed'].includes(j.status)?j.status:terminal(j.status)?'pending':'active';
+    const label=j.status==='done'?'已完成':j.status==='failed'?'失败':terminal(j.status)?(j.libtv?'待取回':'待核对'):'处理中';
+    const meta=(j.libtv?'LibTV · ':j.hosted_quote?'托管 · '+j.hosted_quote.resolution+' · ':j.direct?'直连 · ':'实例 · ')+jobDate(j.started_at)+' · '+
       (j.mode==='story'?j.total+' 段故事':'单片')+(j.media?' · '+j.media.seconds.toFixed(2)+' 秒':'')+
       (j.soundtrack_count?' · 含配乐版':'');
     const load=async()=>{
@@ -1516,11 +1686,20 @@ async function showHistory(){
         row(button('返回记录',showHistory,'outline'),button('保存',saveTitle,'strong')));
       input.focus();input.select();
     };
-    const card=h('div','historyRow',row(h('h3','grow',j.title||'未命名作品'),h('span','chip',label)),
-      row(small(meta),h('div','row',button('改名',rename,'plain tiny'),button('打开',load,'outline tiny','play'))));
+    const actions=h('div','row',button('改名',rename,'plain tiny'));
+    if(j.status==='done'){
+      const dl=h('a','btn outline tiny',icon('download'),'下载成片');
+      dl.href='/api/video/'+j.job_id;dl.download='天素罗_'+j.job_id.slice(0,8)+'.mp4';
+      actions.append(dl);
+    }
+    actions.append(button('打开',load,'strong tiny','play'));
+    const card=h('div','historyRow '+category,row(h('h3','grow',j.title||'未命名作品'),h('span','chip',label)),
+      small(meta),row(small((j.roles||[]).join(' · ')),actions));
+    entries.push({card,category,keywords:[j.title,meta,label,...(j.roles||[])].join(' ').toLowerCase()});
     rows.append(card);
   }
-  modal('作品记录',jobs.length?rows:p('生成的任务和成片会保存在这里。','blank'));
+  updateRows();
+  modal('作品记录',jobs.length?stack(toolbar,count,empty,rows):p('生成的任务和成片会保存在这里。','blank'));
 }
 async function refreshInstance(){
   if(loadingStatus)return;
@@ -1697,7 +1876,7 @@ function guide(){
     h('h3','','1　添加角色'),p('在角色仓库填写名称、外形与动作特征，选一张最清楚的参考图。也可以仅用文字。按本次选图顺序标注图号。'),
     h('h3','','2　选择编剧'),p('可选本机编剧、兼容 OpenAI 的独立接口，或已运行实例中的备用编剧。角色图会在生成时发送给视频服务，编剧只读取文字与图号。'),
     button('打开编剧设置',openWriter,'outline','wand'),
-    h('h3','','3　选择生成方式'),p('「租用实例」按开机时间计费。「平台托管」按视频秒数计费，需单独配置令牌，本机图可直传 AutoDL。切换服务会保留优化稿。'),
+    h('h3','','3　选择生成方式'),p('「租用实例」按开机时间计费。「平台托管」按视频秒数计费，需单独配置令牌，本机图可直传 AutoDL。「LibTV 画布」先发草稿，在画布检查会员权限和费用，生成后回来取回。切换服务会保留优化稿。'),
     button('如何使用托管',hostedGuide,'outline tiny','help'),
     h('pre','','本地或自管服务\nTSSL_COMFYUI_URL=http://127.0.0.1:8188\n\n或 AutoDL 应用实例\nTSSL_AUTODL_TOKEN\nTSSL_AUTODL_INSTANCE_UUID'),
     h('h3','','4　选择时长'),p('单片可按秒选择。故事能统一设置，也可逐段修改。'+
@@ -1714,6 +1893,7 @@ async function init(){
   try{
     [caps]=await Promise.all([api('capabilities'),reloadLibrary()]);
     $('version').textContent='天素罗  v'+caps.version+'  ·  本机工作台';
+    pictureShortcuts();
     $('history').onclick=()=>showHistory().catch(e=>notice(e.message));
     $('library').onclick=()=>openLibrary(!task().jobId&&!busy(task())?task():null).catch(e=>notice(e.message));
     $('compute').onclick=()=>openCompute().catch(e=>notice(e.message));
@@ -1724,10 +1904,13 @@ async function init(){
     drafts.forEach(t=>{if((!caps.motion&&t.transition==='motion')||(!canFrame(t)&&t.transition==='frame'))t.transition='auto';});
     render();
     refreshInstance();drafts.forEach(t=>t.writing?pollDraft(t):poll(t,true));
-    setInterval(()=>drafts.forEach(t=>t.writing?pollDraft(t):poll(t)),3000);
+    setInterval(()=>{
+      if(!progressRequest)drafts.filter(t=>pendingId(t)).forEach(readProgress);
+    },3000);
     setInterval(()=>api('heartbeat',{}).catch(()=>{}),15000);
+    setInterval(updateTimer,1000);
     if(caps.video==='autodl')setInterval(refreshInstance,30000);
-    window.addEventListener('focus',()=>{refreshInstance();drafts.forEach(t=>poll(t,true));});
+    window.addEventListener('focus',()=>{refreshInstance();drafts.forEach(t=>t.writing?pollDraft(t):poll(t,true));});
   }catch(e){
     $('notices').replaceChildren(p(e.message,'fail'),button('重试',()=>location.reload(),'outline'));
   }

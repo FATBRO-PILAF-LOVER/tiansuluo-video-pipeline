@@ -32,8 +32,8 @@ class LibTV(Isolated):
         if self.fail==args[0]:
             raise RuntimeError("模拟连接中断")
         if args[0]=="model":
-            return json.dumps(dict(schema=dict(modelName=libtv.MODEL_NAME,properties=dict(
-                resolution={"enum":[{"value":"720p"}]},ratio={"enum":["9:16"]},
+            return json.dumps(dict(schema=dict(modelName=libtv.MODELS[args[1]],properties=dict(
+                resolution={"enum":[{"value":"720p"}]},ratio={"enum":[{"value":"adaptive"},"9:16"]},
                 duration=dict(min=4,max=30), modeType={"items":{"image2video":[1,10]}}))))
         if args[:2]==("project","list"):
             return json.dumps({"projectMetaList":[{"id":55,"name":"画布","uuid":"test-project","ownerId":"private"}]})
@@ -116,6 +116,17 @@ class LibTV(Isolated):
         self.assertEqual(self.send(quality="high").status_code,200)
         self.wait_job(self.key,"failed")
         self.assertEqual([a[0] for a in self.calls],["project","model"])
+
+    def test_mini_selection_is_explicit_and_limited(self):
+        for changes in [dict(libtv_model="invalid"),dict(libtv_model=libtv.MINI_KEY,duration_sec=16),
+                        dict(libtv_model=libtv.MINI_KEY,quality="high")]:
+            self.assertEqual(self.send(**changes).status_code, 400)
+        self.assertFalse(self.calls)
+        self.assertEqual(self.send(libtv_model=libtv.MINI_KEY).status_code, 200)
+        job=self.wait_job(self.key, "paused")
+        self.assertEqual(job["workflow_id"],libtv.MINI_KEY)
+        self.assertIn("model=StarVideo 2.0 Mini",self.calls[-1])
+        self.assertEqual(self.send().status_code, 409)
 
     def test_wrong_canvas_stops_before_upload(self):
         def wrong(*args, **kwargs):

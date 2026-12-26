@@ -9,6 +9,11 @@ const timer=setInterval(()=>{
   const route=name=>find('[data-route="'+name+'"]');
   try{
     if(step===0&&btn('填入示例')){
+      const transfer=new DataTransfer();
+      transfer.items.add(new File(['demo'],'demo.png',{type:'image/png'}));
+      doc.dispatchEvent(new ClipboardEvent('paste',{clipboardData:transfer,cancelable:true}));
+      if(!btn('用作角色图')||!btn('用作场景图'))return done('missing paste choices');
+      find('#close').click();
       step++;btn('填入示例').click();btn('优化提示词').click();
     }else if(step===1&&btn('按剧本生成')){
       step++;route('hosted').click();

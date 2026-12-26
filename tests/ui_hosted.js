@@ -36,11 +36,15 @@ const tick=setInterval(()=>{
       check(doc.body.textContent.includes('¥0.24–¥0.30'),'estimate missing');
       btn('填入示例').click();fits();
       route('libtv').click();
+      check(doc.body.textContent.includes('可能要求会员'),'missing membership warning');
+      set('画布模型','star-video2-mini');
+      check(!btn('20 秒')&&!select('画质').querySelector('option[value="high"]'),'mini limits');
       check(!btn('发送到 LibTV 画布'),'missing project was accepted');
       const project=doc.querySelector('input[placeholder*="画布链接"]');
       project.value='https://www.libtv.com/canvas?projectId=demo-project';
       project.dispatchEvent(new Event('input',{bubbles:true}));
       fits();btn('发送到 LibTV 画布').click();
+      check(id('modal').textContent.includes('StarVideo 2.0 Mini'),'wrong model');
       check(id('modal').textContent.includes('demo-project')&&id('modal').textContent.includes('不会点击生成'),'missing canvas confirmation');
       btn('取消').click();
       btn('发送到 LibTV 画布').click();stage=.75;btn('确认发送草稿').click();

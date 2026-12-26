@@ -94,7 +94,15 @@ const tick=setInterval(()=>{
    if(doc.querySelector('[data-route="hosted"]')?.ariaPressed!=='true')return report('comparison lost backend');
    if(get('idea').value!=='演示')return report('comparison lost outline');
    step++;get('history').click();
- }else if(step===7&&btn('打开')){step++;btn('打开').click();}
+ }else if(step===7&&btn('打开')){
+   const search=doc.querySelector('input[aria-label="搜索作品"]');
+   if(!search||!doc.querySelector('.historyRow a[download]'))return report('missing quick download');
+   search.value='xxx-missing-title';search.dispatchEvent(new Event('input'));
+   if(doc.querySelector('.historyRow:not([hidden])'))return report('title filter ignored');
+   search.value='小船';search.dispatchEvent(new Event('input'));
+   if(!doc.querySelector('.historyRow:not([hidden])'))return report('cannot restore history');
+   step++;btn('打开').click();
+ }
  else if(step===8&&btn('清空并返回')){
    if(!btn('修改创意'))return report('missing original revise');
    btn('清空并返回').click();
@@ -172,6 +180,12 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                 return self.reply(json.dumps(response).encode(),"application/json")
             if board and path == "/board-fixture":
                 return self.reply(json.dumps(board).encode(), "application/json")
+            if prompt and path == "/api/updates":
+                cursor="render" if intercepted else "writing"
+                return self.reply(json.dumps({"cursor":[cursor]}).encode(), "application/json")
+            if prompt and path.startswith("/api/drafts/"):
+                reply = {"status":"done","result":{"script":"OPTIMIZED: green ball on blue water"}}
+                return self.reply(json.dumps(reply).encode(), "application/json")
             if prompt and intercepted and path == "/api/generate/"+intercepted[0]["request_id"]:
                 job = dict(intercepted[0], mode="single", total=1, segment_paths=[], clips=[], message="等待实例",
                            status="booting", plans=[], cast=[])
@@ -199,9 +213,10 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                 r = case.api.get(path)
                 if (hosted or prompt) and path == "/api/capabilities":
                     caps = r.json()
+                    caps["live_updates"] = bool(prompt)
                     caps.update(video="unconfigured",writer={"configured":True,"provider":"local","label":"本机编剧"})
                     caps["hosted"].update(configured=receipt,storage=False)
-                    caps["libtv"]=dict(installed=True,signed_in=True,model="Seedance 2.6 Flash")
+                    caps["libtv"]=dict(installed=True,signed_in=True,model=s.libtv.MODEL_NAME,models=s.libtv.MODELS)
                     if prompt:
                         caps.update(video="autodl",max_hourly=3)
                     return self.reply(json.dumps(caps).encode(),"application/json")
@@ -231,7 +246,7 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
                 return self.reply(r.content, "application/json", r.status_code)
             if prompt and self.path.startswith("/api/drafts/"):
                 calls.append(json.loads(data))
-                reply = {"status":"done","result":{"script":"OPTIMIZED: green ball on blue water"}}
+                reply = {"status":"writing","started_at":time.time()}
                 return self.reply(json.dumps(reply).encode(), "application/json")
             if prompt and self.path == "/api/generate":
                 intercepted.append(json.loads(data))
@@ -317,6 +332,7 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
     case.assertFalse(unexpected)
     case.assertEqual(list(s._jobs), [playback] if playback else [])
     if prompt:
+        case.assertIn("/api/updates", visits)
         case.assertEqual(len(calls), 1)
         case.assertEqual(len(intercepted), 1)
         case.assertEqual(intercepted[0]["theme"], calls[0]["theme"])
@@ -341,6 +357,7 @@ def run(case, browser, width, snapshot=None, playback=None, board=None, hosted=F
     if hosted:
         case.assertEqual(len(canvas_calls),1)
         case.assertEqual(canvas_calls[0]["libtv_project"],"demo-project")
+        case.assertEqual(canvas_calls[0]["libtv_model"],s.libtv.MINI_KEY)
         case.assertIs(canvas_calls[0]["confirm_libtv"],True)
         case.assertFalse(canvas_calls[0]["shutdown_after"])
         case.assertNotIn("hosted_urls",canvas_calls[0])

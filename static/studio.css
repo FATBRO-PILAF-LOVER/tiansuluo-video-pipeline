@@ -253,7 +253,24 @@ dialog::backdrop{background:rgba(18,35,31,.37);backdrop-filter:blur(3px)}
 .photo img{width:100%;height:115px;object-fit:contain}
 .photo button[aria-pressed=true]:first-child{border:2px solid #387665;background:#edf7f0}
 .photo .danger{font-size:12px;padding:3px}
-.historyRow{padding:15px}
+.historyRow{padding:15px;gap:8px}
+.historyRow .chip{flex-shrink:0}
+.historyRow.pending .chip{background:#fff2d7;color:#805323}
+.historyRow.failed .chip{background:#fff0e9;color:var(--danger)}
+.historyRow>.row:last-child{flex-wrap:wrap}
+.historyRow>.row:last-child>.row{flex-wrap:wrap;margin-left:auto;gap:6px}
+.history-tools{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;position:sticky;top:0;background:white;padding:6px 0;z-index:1}
+input[type=search]{width:100%;min-width:0;border:1px solid #dfe4dc;border-radius:11px;background:#fff;padding:9px 12px}
+.editor.receiving{outline:3px dashed #36816c;outline-offset:3px;background:#f1f9f4}
+.pasted-picture{margin:auto;border-radius:12px;background:#f4f5ef}
+.shoot-summary{padding:12px 14px;background:#f5f8f4;border:1px solid #e2ebe2;border-radius:13px;display:grid;gap:9px}
+.shoot-summary .row,.live-row{flex-wrap:wrap;gap:5px 10px}
+.shoot-summary .small{color:#4a655d;line-height:1.65}
+.live-row{display:flex;align-items:center;justify-content:space-between;color:var(--green)}
+.pulse{width:8px;height:8px;background:#299471;border-radius:50%;box-shadow:0 0 0 4px #e0f2ea;margin-left:4px}
+#stageTime{font-variant-numeric:tabular-nums}
+@media(max-width:790px){.shoot-summary{display:none}}
+@media(min-width:791px){.editor:has(#actions .actionrow) #actions:has(.actionrow){position:sticky;bottom:0;padding:12px 0 8px;background:white;box-shadow:0 -10px 12px -7px #fff;z-index:2}}
 .historyRow h3{font-size:14px!important;line-height:1.65}
 .machine{padding:11px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
 pre{white-space:pre-wrap;word-break:break-word;padding:14px;background:#f7f8f4;border-radius:10px;margin:0;font:13px/1.8 Consolas,"Microsoft YaHei",sans-serif}

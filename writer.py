@@ -1,11 +1,14 @@
-"""OpenAI-compatible writer selection and short-lived, offline llama.cpp runtime."""
+"""OpenAI-compatible writer selection and demand-loaded, offline llama.cpp runtime."""
+import atexit
 import os
 import json
 import socket
 import subprocess
 import time
 import secrets
+import threading
 from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -63,6 +66,46 @@ def _local_options():
 
 
 @contextmanager
+def _parent_guard(proc):
+    """Close our Windows child on abrupt workbench exit. Without a job, never keep it idle."""
+    if os.name != "nt" or not hasattr(proc, "_handle"):
+        yield False
+        return
+    import ctypes as ct
+    from ctypes.wintypes import DWORD, HANDLE
+
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION. Only LimitFlags is nonzero.
+    class Limits(ct.Structure):
+        _fields_ = [("times", ct.c_int64 * 2), ("flags", DWORD),
+                    ("working_set", ct.c_size_t * 2), ("process_limit", DWORD),
+                    ("affinity", ct.c_size_t), ("classes", DWORD * 2),
+                    ("io", ct.c_uint64 * 6), ("memory", ct.c_size_t * 4)]
+
+    kernel = ct.WinDLL("kernel32")
+    kernel.CreateJobObjectW.restype = HANDLE
+    job = kernel.CreateJobObjectW(None, None)
+    try:
+        limits = Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        protected = bool(job and kernel.SetInformationJobObject(
+            HANDLE(job), 9, ct.byref(limits), ct.sizeof(limits))
+            and kernel.AssignProcessToJobObject(HANDLE(job), HANDLE(int(proc._handle))))
+        yield protected
+    finally:
+        if job:
+            kernel.CloseHandle(HANDLE(job))
+
+
+@dataclass
+class _Engine:
+    address: tuple = field(repr=False)
+    process: subprocess.Popen
+    protected: bool
+
+    def __iter__(self):
+        return iter(self.address)
+
+
+@contextmanager
 def _launch(exe, model):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -76,25 +119,26 @@ def _launch(exe, model):
         "-c", "6144", "-np", "1", "-t", str(max(1, min(6, (os.cpu_count() or 4)//2))),
         "-ngl", layers, "--cache-ram", "0", "--no-ui", "--no-slots", "--no-warmup",
     ]
-    # Only the child process and its caller know this local, single-use session value.
+    # Only this child and its caller know the per-process loopback credential.
     nonce = secrets.token_urlsafe(32)
     env = {k:v for k,v in os.environ.items() if k.upper() in {
         "SYSTEMROOT","WINDIR","PATH","TEMP","TMP","USERPROFILE","LOCALAPPDATA","HOME",
         "APPDATA","PROGRAMDATA","LD_LIBRARY_PATH","VULKAN_SDK","XDG_RUNTIME_DIR","LANG"}}
     env["LLAMA_API_KEY"] = nonce
-    with requests.Session() as probe:
+    with requests.Session() as probe, ExitStack() as cleanup:
         probe.trust_env = False
         probe.headers.update({"Authorization": "Bearer " + nonce})
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, env=env, cwd=exe.resolve().parent,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
+            protected = cleanup.enter_context(_parent_guard(proc))
             end = time.monotonic() + int(os.getenv("TSSL_WRITER_START_TIMEOUT") or 240)
             while time.monotonic() < end:
                 if proc.poll() is not None:
                     raise RuntimeError(f"编剧引擎退出（{proc.returncode}），请检查模型、内存或驱动")
                 try:
-                    health = probe.get(url[:-3]+"/health", timeout=5, allow_redirects=False)
+                    health = probe.get(url[:-3]+"/health", timeout=(.3, 5), allow_redirects=False)
                     if health.status_code == 200:
                         resp = probe.get(url + "/models", timeout=5, allow_redirects=False)
                         if resp.status_code == 200 and any(m.get("id") == alias for m in resp.json().get("data", [])):
@@ -104,7 +148,15 @@ def _launch(exe, model):
                 time.sleep(.5)
             else:
                 raise RuntimeError("编剧引擎启动超时，可检查内存或调整 TSSL_WRITER_START_TIMEOUT")
-            yield url, alias, nonce
+            if protected:
+                # Never keep a server resident if the executable ignores LLAMA_API_KEY.
+                try:
+                    anonymous = probe.get(url + "/models", headers={"Authorization": None},
+                                          timeout=3, allow_redirects=False)
+                    protected = anonymous.status_code in (401, 403)
+                except requests.RequestException:
+                    protected = False
+            yield _Engine((url, alias, nonce), proc, protected)
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -132,13 +184,104 @@ def local_server():
     raise RuntimeError("本机编剧未就绪。" + "。".join(errors))
 
 
+def _keep_alive():
+    if os.getenv("TSSL_WRITER_BIN"):  # User-supplied servers retain one-call lifetime.
+        return 0
+    try:
+        return min(120, max(0, int(os.getenv("TSSL_WRITER_KEEP_ALIVE", "90"))))
+    except ValueError:
+        return 0
+
+
+def _engine_key():
+    def identity(path):
+        info = path.stat()
+        return path.resolve(), info.st_ino, info.st_size, info.st_mtime_ns
+    options = tuple((identity(binary), identity(model)) for binary, model in _local_options())
+    return options, os.getenv("TSSL_WRITER_GPU_LAYERS")
+
+
+@dataclass
+class _Idle:
+    engine: _Engine
+    key: tuple
+    until: float
+    timer: threading.Timer
+    cleanup: ExitStack
+
+
+_writer_lock = threading.Lock()
+_idle_lock = threading.Lock()
+_idle = None
+_shutdown_epoch = 0
+
+
+def _expire():
+    global _idle
+    with _idle_lock:
+        # A cancelled callback may already have started when the next draft arrived.
+        if _idle and _idle.timer is threading.current_thread():
+            old, _idle = _idle, None
+            old.cleanup.close()
+
+
+def shutdown_local():
+    """Release an idle writer now. An active request can finish but cannot re-arm its timer."""
+    global _idle, _shutdown_epoch
+    with _idle_lock:
+        _shutdown_epoch += 1
+        if _idle:
+            old, _idle = _idle, None
+            old.timer.cancel()
+            old.cleanup.close()
+
+
+atexit.register(shutdown_local)
+
+
+@contextmanager
+def _warm_server():
+    """Reuse the local engine only. Every draft still sends its complete current request."""
+    global _idle
+    with _writer_lock:
+        with _idle_lock:
+            previous, _idle = _idle, None
+            epoch = _shutdown_epoch
+            if previous:
+                previous.timer.cancel()
+        with previous.cleanup if previous else ExitStack() as stack:
+            ttl = _keep_alive()
+            key = _engine_key() if ttl else None
+            if (previous and previous.key == key and time.monotonic() < previous.until
+                    and previous.engine.process.poll() is None):
+                engine = previous.engine
+            else:
+                stack.close()
+                engine = stack.enter_context(local_server())
+            # Any exception during writing unwinds the stack, with no retry or fallback.
+            yield engine
+            if not ttl or not engine.protected or engine.process.poll() is not None:
+                return
+            with _idle_lock:
+                if epoch != _shutdown_epoch:
+                    return
+                timer = threading.Timer(ttl, _expire)
+                timer.daemon = True
+                try:
+                    timer.start()
+                except RuntimeError:
+                    return  # No timer available. ExitStack still closes the child.
+                _idle = _Idle(engine, key, time.monotonic() + ttl, timer, stack.pop_all())
+
+
 @contextmanager
 def endpoint(instance_uuid):
     mode = provider()
     if mode == "local":
-        with local_server() as (url, name, nonce):
+        with _warm_server() as (url, name, nonce):
             yield mode, url, name, nonce
         return
+    shutdown_local()
     if mode == "external":
         url = config.LLM_BASE_URL
         if not url:
